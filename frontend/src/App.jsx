@@ -1,0 +1,1846 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import AuthScreen from './AuthScreen.jsx'
+import './App.css'
+
+const createInitialAssistantMessages = () => [
+  { role: 'assistant', content: 'Привет! Я помогу с задачами и расписанием. Могу предложить изменения — они сохранятся только после твоего подтверждения.', proposals: [] },
+]
+
+const onboardingSlides = [
+  {
+    eyebrow: 'Добро пожаловать',
+    title: 'Знакомство с Smart Time',
+    text: 'Smart Time помогает поставить цели, собрать задачи и распределить учебную неделю так, чтобы учёба, сон и отдых не мешали друг другу.',
+  },
+  {
+    eyebrow: 'Навигация',
+    title: 'Главная, расписание и календарь',
+    text: 'На главной видно расписание на сегодня и доступен AI-агент. Во вкладке «Расписание» можно управлять задачами и недельным планом. «Календарь» показывает события по месяцам.',
+  },
+  {
+    eyebrow: 'AI-помощник',
+    title: 'Задавайте агенту любые вопросы',
+    text: 'Агент на главной понимает ваши задачи, события и настройки. Попросите составить, облегчить или оптимизировать расписание — изменения появятся только после вашего подтверждения.',
+  },
+]
+
+function OnboardingModal({ onComplete }) {
+  const [step, setStep] = useState(0)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+
+  const finishOnboarding = async (startSchedule) => {
+    setSaving(true)
+    setError('')
+    try {
+      const onboardingResponse = await fetch('/api/onboarding', {
+        method: 'PUT',
+        credentials: 'include',
+      })
+      const data = await onboardingResponse.json()
+      if (!onboardingResponse.ok) throw new Error(data.detail || 'Не удалось завершить знакомство')
+      onComplete(startSchedule)
+    } catch (finishError) {
+      setError(finishError.message || 'Не удалось составить расписание')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const isSetupStep = step === onboardingSlides.length
+
+  return (
+    <div className="onboarding-backdrop" role="dialog" aria-modal="true" aria-labelledby="onboarding-title">
+      <section className="onboarding-modal">
+        <div className="onboarding-progress" aria-label={`Шаг ${step + 1} из ${onboardingSlides.length + 1}`}>
+          {Array.from({ length: onboardingSlides.length + 1 }, (_, index) => (
+            <button
+              type="button"
+              key={index}
+              className={index === step ? 'active' : index < step ? 'done' : ''}
+              aria-label={`Перейти к шагу ${index + 1}`}
+              onClick={() => index < step && setStep(index)}
+            />
+          ))}
+        </div>
+
+        {!isSetupStep ? (
+          <div className="onboarding-slide">
+            <span className="onboarding-eyebrow">{onboardingSlides[step].eyebrow}</span>
+            <h2 id="onboarding-title">{onboardingSlides[step].title}</h2>
+            <p>{onboardingSlides[step].text}</p>
+            <div className={`onboarding-preview preview-${step}`}>
+              {step === 0 && (
+                <>
+                  <span className="preview-brand">S</span>
+                  <strong>Ваш личный планировщик</strong>
+                  <small>Учёба · задачи · сон · события</small>
+                </>
+              )}
+              {step === 1 && (
+                <>
+                  <span>Главная</span><span>Расписание</span><span>Календарь</span><span>Аналитика</span>
+                </>
+              )}
+              {step === 2 && (
+                <>
+                  <span className="preview-bubble user">Составь расписание на неделю</span>
+                  <span className="preview-bubble agent">Конечно! Предлагаю удобный план.</span>
+                </>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="onboarding-slide onboarding-setup">
+            <span className="onboarding-eyebrow">Ваш режим — ваши правила</span>
+            <h2 id="onboarding-title">Составьте расписание на неделю</h2>
+            <p>Добавьте школу, кружки, сон и подъём для нужных дней недели. Можно настроить это сейчас или вернуться позже.</p>
+            {error && <p className="schedule-error" role="alert">{error}</p>}
+          </div>
+        )}
+
+        <div className="onboarding-actions">
+          {step > 0 && (
+            <button type="button" className="ghost-btn" onClick={() => setStep((current) => current - 1)}>
+              Назад
+            </button>
+          )}
+          {isSetupStep ? (
+            <>
+              <button type="button" className="ghost-btn" disabled={saving} onClick={() => finishOnboarding(false)}>
+                {saving ? 'Сохраняем…' : 'Позже'}
+              </button>
+              <button type="button" className="primary-btn" disabled={saving} onClick={() => finishOnboarding(true)}>
+                {saving ? 'Сохраняем…' : 'Составить расписание на неделю'}
+              </button>
+            </>
+          ) : (
+            <button type="button" className="primary-btn" onClick={() => setStep((current) => current + 1)}>
+              Далее
+            </button>
+          )}
+        </div>
+      </section>
+    </div>
+  )
+}
+
+const weekDays = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс']
+const weekdayForDate = (date) => weekDays[(date.getDay() + 6) % 7]
+const dateKey = (date) => {
+  const year = date.getFullYear()
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+const dateFromKey = (value) => {
+  const [year, month, day] = value.split('-').map(Number)
+  return new Date(year, month - 1, day)
+}
+const formatDateKey = (value) => dateFromKey(value).toLocaleDateString('ru-RU', {
+  day: 'numeric',
+  month: 'long',
+  year: 'numeric',
+})
+const createTaskDraft = () => ({
+  title: '',
+  duration: '30',
+  deadline_date: dateKey(new Date()),
+  start_time: '',
+})
+const createEventDraft = () => ({
+  title: '',
+  category: 'lesson',
+  weekdays: [weekdayForDate(new Date())],
+  start: '08:00',
+  end: '09:00',
+})
+const moveDate = (date, days) => {
+  const result = new Date(date)
+  result.setDate(result.getDate() + days)
+  return result
+}
+const timeInMinutes = (time) => {
+  const [hours, minutes] = time.split(':').map(Number)
+  return hours * 60 + minutes
+}
+const getBlocksForDate = (date, events, plannedBlocks, tasks = []) => [
+  ...events
+    .filter((event) => event.weekdays.includes(weekdayForDate(date)))
+    .map((event) => ({ ...event, isPlanned: false })),
+  ...plannedBlocks
+    .filter((block) => block.date === dateKey(date))
+    .map((block) => ({ ...block, category: 'planned', isPlanned: true })),
+  ...tasks
+    .filter((task) => task.deadline_date === dateKey(date))
+    .map((task) => ({
+      ...task,
+      start: task.start_time || '',
+      end: '',
+      category: 'task',
+      isPlanned: false,
+      isTask: true,
+    })),
+].sort((left, right) => left.start.localeCompare(right.start))
+
+const eventCategories = {
+  sleep: 'Сон',
+  wake: 'Подъём',
+  school: 'Школа',
+  lesson: 'Урок',
+  training: 'Тренировка',
+  meeting: 'Встреча',
+  work: 'Занятость',
+  travel: 'Дорога',
+  task: 'Задача',
+  other: 'Другое',
+}
+
+const categoryStyles = {
+  sleep: 'blue',
+  wake: 'orange',
+  school: 'school',
+  lesson: 'study',
+  training: 'green',
+  meeting: 'orange',
+  work: 'orange',
+  travel: 'blue',
+  other: 'blue',
+  planned: 'purple',
+  task: 'purple',
+}
+
+const createDefaultSettings = () => ({
+  timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+  preferred_study_time: 'any',
+  schedule_flexibility: 'medium',
+  preferred_workload: 'medium',
+  planning_notes: '',
+})
+
+const quickMentions = [
+  'Что мне делать сейчас?',
+  'Составь расписание на неделю',
+  'Сделай день легче',
+  'Оптимизируй нагрузку',
+]
+
+const pageLabels = {
+  home: 'Главная',
+  schedule: 'Расписание',
+  calendar: 'Календарь',
+  analytics: 'Аналитика',
+  settings: 'Настройки планирования',
+}
+
+const describeProposal = (proposal, tasks, plannedBlocks) => {
+  const { action, arguments: args } = proposal
+  if (action === 'add_task') {
+    const deadline = args.deadline_date ? formatDateKey(args.deadline_date) : args.deadline
+    const startTime = args.start_time ? `, начало в ${args.start_time}` : ''
+    return `Добавить задачу «${args.title}»: ${args.duration}, дедлайн ${deadline}${startTime}.`
+  }
+  if (action === 'mark_task_done') {
+    const task = tasks.find((item) => item.id === args.task_id)
+    return `Отметить выполненной задачу «${task?.title ?? `#${args.task_id}`}».`
+  }
+  if (action === 'delete_task') {
+    const task = tasks.find((item) => item.id === args.task_id)
+    return `Удалить задачу «${task?.title ?? `#${args.task_id}`}» из списка.`
+  }
+  if (action === 'delete_planned_block') {
+    const block = plannedBlocks.find((item) => item.id === args.block_id)
+    const description = block
+      ? `«${block.title}» (${formatDateKey(block.date)}, ${block.start}–${block.end})`
+      : `блок #${args.block_id}`
+    return `Удалить блок расписания ${description}.`
+  }
+  if (action === 'add_recurring_event') {
+    return `Добавить событие «${args.title}» (${args.weekdays.join(', ')}, ${args.start}–${args.end}).`
+  }
+  if (action === 'edit_settings') {
+    return `Обновить настройки: часовой пояс ${args.timezone}, время занятий ${args.preferred_study_time}, гибкость ${args.schedule_flexibility}, нагрузка ${args.preferred_workload}${args.planning_notes ? `, пожелания: «${args.planning_notes}»` : ''}.`
+  }
+  if (args.blocks.length === 0) return 'Очистить недельный план: удалить все его блоки.'
+  const preview = args.blocks.slice(0, 14).map((block) => `${formatDateKey(block.date)} ${block.start}–${block.end}: ${block.title}`).join('\n')
+  const remaining = args.blocks.length > 14 ? `\n…и ещё ${args.blocks.length - 14} блоков` : ''
+  return `Заменить текущий недельный план на ${args.blocks.length} блоков:\n${preview}${remaining}`
+}
+
+function App() {
+  const [todayDate, setTodayDate] = useState(() => new Date())
+  const [user, setUser] = useState(null)
+  const [authLoading, setAuthLoading] = useState(true)
+  const [authError, setAuthError] = useState('')
+  const [scheduleOwner, setScheduleOwner] = useState(null)
+  const [scheduleStatus, setScheduleStatus] = useState('loading')
+  const [scheduleError, setScheduleError] = useState('')
+  const [scheduleErrorOwner, setScheduleErrorOwner] = useState(null)
+  const [calendarDate, setCalendarDate] = useState(() => new Date())
+  const [calendarDayOpen, setCalendarDayOpen] = useState(false)
+  const [calendarMonth, setCalendarMonth] = useState(() => {
+    const today = new Date()
+    return new Date(today.getFullYear(), today.getMonth(), 1)
+  })
+  const [tasks, setTasks] = useState([])
+  const [page, setPage] = useState('home')
+  const [settings, setSettings] = useState(createDefaultSettings)
+  const [settingsOwner, setSettingsOwner] = useState(null)
+  const [settingsStatus, setSettingsStatus] = useState('loading')
+  const [settingsError, setSettingsError] = useState('')
+  const [events, setEvents] = useState([])
+  const [eventsOwner, setEventsOwner] = useState(null)
+  const [eventsStatus, setEventsStatus] = useState('loading')
+  const [eventsError, setEventsError] = useState('')
+  const [scheduleCompleted, setScheduleCompleted] = useState(false)
+  const [scheduleCompletionOwner, setScheduleCompletionOwner] = useState(null)
+  const [scheduleCompletionError, setScheduleCompletionError] = useState('')
+  const [scheduleCompletionSaving, setScheduleCompletionSaving] = useState(false)
+  const [scheduleCompletionConfirmOpen, setScheduleCompletionConfirmOpen] = useState(false)
+  const [plannedBlocks, setPlannedBlocks] = useState([])
+  const [plannedBlocksOwner, setPlannedBlocksOwner] = useState(null)
+  const [plannedBlocksError, setPlannedBlocksError] = useState('')
+  const [sleepLogs, setSleepLogs] = useState([])
+  const [sleepLogsOwner, setSleepLogsOwner] = useState(null)
+  const [sleepLogsStatus, setSleepLogsStatus] = useState('loading')
+  const [sleepLogsError, setSleepLogsError] = useState('')
+  const [sleepLogDraft, setSleepLogDraft] = useState(() => ({ date: dateKey(new Date()), hours: '' }))
+  const [assistantMessages, setAssistantMessages] = useState(createInitialAssistantMessages)
+  const chatBoxRef = useRef(null)
+  const [assistantInput, setAssistantInput] = useState('')
+  const [assistantLoading, setAssistantLoading] = useState(false)
+  const [assistantError, setAssistantError] = useState('')
+  const [onboardingOpen, setOnboardingOpen] = useState(false)
+  const [eventDraft, setEventDraft] = useState(createEventDraft)
+  const [scheduleEditorOpen, setScheduleEditorOpen] = useState(false)
+  const scheduleEditorRef = useRef(null)
+  const [scheduleDraft, setScheduleDraft] = useState(createTaskDraft)
+  const weekDates = useMemo(
+    () => weekDays.map((_, index) => moveDate(todayDate, index)),
+    [todayDate]
+  )
+  const todayBlocks = getBlocksForDate(todayDate, events, plannedBlocks, tasks)
+  const selectedDayBlocks = getBlocksForDate(calendarDate, events, plannedBlocks, tasks)
+  const monthDays = useMemo(() => {
+    const firstDay = new Date(calendarMonth.getFullYear(), calendarMonth.getMonth(), 1)
+    const offset = (firstDay.getDay() + 6) % 7
+    const daysInMonth = new Date(calendarMonth.getFullYear(), calendarMonth.getMonth() + 1, 0).getDate()
+    const cellCount = Math.ceil((offset + daysInMonth) / 7) * 7
+    const start = moveDate(firstDay, -offset)
+    return Array.from({ length: cellCount }, (_, index) => moveDate(start, index))
+  }, [calendarMonth])
+  const todayKey = dateKey(todayDate)
+  const weeklyCommitmentMinutes = useMemo(
+    () => weekDates.reduce((total, date) => {
+      const intervals = getBlocksForDate(date, events, plannedBlocks, tasks)
+        .filter((block) => block.start && block.end)
+        .map((block) => {
+          const start = timeInMinutes(block.start)
+          let end = timeInMinutes(block.end)
+          if (block.category === 'sleep' && end < start) end += 24 * 60
+          return [start, end]
+        })
+        .sort((left, right) => left[0] - right[0])
+      let dayTotal = 0
+      let intervalStart = null
+      let intervalEnd = null
+      intervals.forEach(([start, end]) => {
+        if (intervalStart === null) {
+          intervalStart = start
+          intervalEnd = end
+        } else if (start <= intervalEnd) {
+          intervalEnd = Math.max(intervalEnd, end)
+        } else {
+          dayTotal += intervalEnd - intervalStart
+          intervalStart = start
+          intervalEnd = end
+        }
+      })
+      if (intervalStart !== null) dayTotal += intervalEnd - intervalStart
+      return total + dayTotal
+    }, 0),
+    [weekDates, events, plannedBlocks, tasks]
+  )
+  const taskStats = useMemo(() => ({
+    total: tasks.length,
+    completed: tasks.filter((task) => task.done).length,
+    remaining: tasks.filter((task) => !task.done).length,
+  }), [tasks])
+  const recentSleepLogs = useMemo(() => {
+    const start = dateKey(moveDate(todayDate, -6))
+    return sleepLogs.filter((log) => log.date >= start && log.date <= todayKey)
+  }, [sleepLogs, todayDate, todayKey])
+  const averageSleepHours = recentSleepLogs.length
+    ? recentSleepLogs.reduce((total, log) => total + log.hours, 0) / recentSleepLogs.length
+    : null
+  const sleepGoalHours = averageSleepHours ?? 8
+  const weeklyFreeHours = Math.max(0, 168 - sleepGoalHours * 7 - weeklyCommitmentMinutes / 60)
+  const monthLabel = calendarMonth.toLocaleDateString('ru-RU', { month: 'long', year: 'numeric' })
+  const activeTaskDraft = scheduleDraft
+  const setActiveTaskDraft = setScheduleDraft
+
+  useEffect(() => {
+    if (chatBoxRef.current) {
+      chatBoxRef.current.scrollTop = chatBoxRef.current.scrollHeight
+    }
+  }, [assistantMessages, assistantLoading])
+
+  useEffect(() => {
+    if (!calendarDayOpen) return
+
+    const closeOnEscape = (event) => {
+      if (event.key === 'Escape') setCalendarDayOpen(false)
+    }
+    window.addEventListener('keydown', closeOnEscape)
+    return () => window.removeEventListener('keydown', closeOnEscape)
+  }, [calendarDayOpen])
+
+  useEffect(() => {
+    const updateCurrentDate = () => {
+      const nextDate = new Date()
+      setTodayDate((currentDate) =>
+        dateKey(currentDate) === dateKey(nextDate) ? currentDate : nextDate
+      )
+    }
+
+    const timer = window.setInterval(updateCurrentDate, 60 * 1000)
+    window.addEventListener('focus', updateCurrentDate)
+
+    return () => {
+      window.clearInterval(timer)
+      window.removeEventListener('focus', updateCurrentDate)
+    }
+  }, [])
+
+  useEffect(() => {
+    let active = true
+
+    fetch('/api/me', { credentials: 'include' })
+      .then(async (response) => {
+        if (response.status === 401) return null
+        if (!response.ok) throw new Error('Не удалось проверить сессию')
+        return response.json()
+      })
+      .then((data) => {
+        if (!active) return
+        setUser(data?.user ?? null)
+        setOnboardingOpen(Boolean(data?.user && data.user.onboarding_completed === false))
+      })
+      .catch(() => {
+        if (active) setAuthError('Сервер авторизации недоступен. Запустите backend и обновите страницу.')
+      })
+      .finally(() => {
+        if (active) setAuthLoading(false)
+      })
+
+    return () => {
+      active = false
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!user) return
+
+    let active = true
+
+    fetch('/api/schedule', { credentials: 'include' })
+      .then(async (response) => {
+        const data = await response.json()
+        if (!response.ok) throw new Error(data.detail || 'Не удалось загрузить расписание')
+        return data
+      })
+      .then((data) => {
+        if (!active) return
+        setTasks(data.tasks)
+        setScheduleOwner(user.username)
+        setScheduleStatus('saved')
+        setScheduleError('')
+        setScheduleErrorOwner(null)
+      })
+      .catch((error) => {
+        if (!active) return
+        setScheduleError(error.message || 'Не удалось загрузить расписание')
+        setScheduleErrorOwner(user.username)
+        setScheduleStatus('error')
+      })
+
+    return () => {
+      active = false
+    }
+  }, [user])
+
+  useEffect(() => {
+    if (!user) return
+
+    let active = true
+    fetch('/api/settings', { credentials: 'include' })
+      .then(async (response) => {
+        const data = await response.json()
+        if (!response.ok) throw new Error(data.detail || 'Не удалось загрузить настройки')
+        return data
+      })
+      .then((data) => {
+        if (!active) return
+        setSettings({
+          ...data.settings,
+          timezone: data.initialized ? data.settings.timezone : createDefaultSettings().timezone,
+        })
+        setSettingsOwner(user.username)
+        setSettingsStatus('saved')
+        setSettingsError('')
+      })
+      .catch((error) => {
+        if (!active) return
+        setSettingsError(error.message || 'Не удалось загрузить настройки')
+        setSettingsOwner(user.username)
+        setSettingsStatus('error')
+      })
+
+    fetch('/api/recurring-events', { credentials: 'include' })
+      .then(async (response) => {
+        const data = await response.json()
+        if (!response.ok) throw new Error(data.detail || 'Не удалось загрузить события')
+        return data
+      })
+      .then((data) => {
+        if (!active) return
+        setEvents(data.events)
+        setEventsOwner(user.username)
+        setEventsStatus('saved')
+        setEventsError('')
+      })
+      .catch((error) => {
+        if (!active) return
+        setEventsError(error.message || 'Не удалось загрузить события')
+        setEventsOwner(user.username)
+        setEventsStatus('error')
+      })
+
+    fetch('/api/schedule-completion', { credentials: 'include' })
+      .then(async (response) => {
+        const data = await response.json()
+        if (!response.ok) throw new Error(data.detail || 'Не удалось загрузить статус расписания')
+        return data
+      })
+      .then((data) => {
+        if (!active) return
+        setScheduleCompleted(data.completed)
+        setScheduleCompletionOwner(user.username)
+        setScheduleCompletionError('')
+      })
+      .catch((error) => {
+        if (!active) return
+        setScheduleCompletionOwner(user.username)
+        setScheduleCompletionError(error.message || 'Не удалось загрузить статус расписания')
+      })
+
+    fetch('/api/planned-blocks', { credentials: 'include' })
+      .then(async (response) => {
+        const data = await response.json()
+        if (!response.ok) throw new Error(data.detail || 'Не удалось загрузить план')
+        return data
+      })
+      .then((data) => {
+        if (!active) return
+        setPlannedBlocks(data.blocks)
+        setPlannedBlocksOwner(user.username)
+        setPlannedBlocksError('')
+      })
+      .catch((error) => {
+        if (active) setPlannedBlocksError(error.message || 'Не удалось загрузить сохранённый план')
+      })
+
+    return () => {
+      active = false
+    }
+  }, [user])
+
+  useEffect(() => {
+    if (!user) return
+
+    let active = true
+    const endDate = new Date()
+    const startDate = moveDate(endDate, -364)
+    fetch(`/api/sleep-logs?start_date=${dateKey(startDate)}&end_date=${dateKey(endDate)}`, { credentials: 'include' })
+      .then(async (response) => {
+        const data = await response.json()
+        if (!response.ok) throw new Error(data.detail || 'Не удалось загрузить записи сна')
+        return data
+      })
+      .then((data) => {
+        if (!active) return
+        setSleepLogs(data.logs)
+        setSleepLogsOwner(user.username)
+        setSleepLogsStatus('saved')
+        setSleepLogsError('')
+      })
+      .catch((error) => {
+        if (!active) return
+        setSleepLogsError(error.message || 'Не удалось загрузить записи сна')
+        setSleepLogsOwner(user.username)
+        setSleepLogsStatus('error')
+      })
+
+    return () => {
+      active = false
+    }
+  }, [user])
+
+  useEffect(() => {
+    if (!user) return
+
+    fetch('/api/analytics', { credentials: 'include' })
+      .then(async (response) => {
+        const data = await response.json()
+        if (!response.ok) throw new Error(data.detail || 'Не удалось загрузить аналитику')
+        return data
+      })
+      .then(() => {})
+      .catch(() => {})
+  }, [user])
+
+  useEffect(() => {
+    if (!user || scheduleOwner !== user.username) return
+
+    let active = true
+    const timer = window.setTimeout(async () => {
+      setScheduleStatus('saving')
+      setScheduleError('')
+      try {
+        const response = await fetch('/api/schedule', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify({ tasks }),
+        })
+        const data = await response.json()
+        if (!response.ok) throw new Error(data.detail || 'Не удалось сохранить расписание')
+        if (active) {
+          setScheduleError('')
+          setScheduleErrorOwner(null)
+          setScheduleStatus('saved')
+        }
+      } catch (error) {
+        if (!active) return
+        setScheduleError(error.message || 'Не удалось сохранить расписание')
+        setScheduleErrorOwner(user.username)
+        setScheduleStatus('error')
+      }
+    }, 400)
+
+    return () => {
+      active = false
+      window.clearTimeout(timer)
+    }
+  }, [scheduleOwner, tasks, user])
+
+  const currentScheduleStatus = scheduleOwner === user?.username
+    ? scheduleStatus
+    : scheduleErrorOwner === user?.username ? 'error' : 'loading'
+  const scheduleDataError = settingsStatus === 'error'
+    ? settingsError
+    : scheduleErrorOwner === user?.username
+      ? scheduleError
+      : eventsStatus === 'error'
+        ? eventsError
+        : plannedBlocksError
+  const scheduleDataReady = Boolean(user)
+    && settingsOwner === user?.username
+    && settingsStatus === 'saved'
+    && scheduleOwner === user?.username
+    && eventsOwner === user?.username
+    && plannedBlocksOwner === user?.username
+
+  useEffect(() => {
+    if (!scheduleDataReady) return
+
+    const timer = window.setTimeout(() => {
+      void fetch('/api/analytics', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          date: todayKey,
+          total_tasks: taskStats.total,
+          completed_tasks: taskStats.completed,
+          remaining_tasks: taskStats.remaining,
+          occupied_minutes: weeklyCommitmentMinutes,
+          free_hours: weeklyFreeHours,
+          average_sleep_hours: averageSleepHours,
+        }),
+      }).catch(() => {})
+    }, 400)
+
+    return () => window.clearTimeout(timer)
+  }, [
+    averageSleepHours,
+    scheduleDataReady,
+    taskStats.completed,
+    taskStats.remaining,
+    taskStats.total,
+    todayKey,
+    weeklyCommitmentMinutes,
+    weeklyFreeHours,
+  ])
+
+  const handleSendAssistantMessage = async (text = assistantInput) => {
+    const prompt = text.trim()
+    if (!prompt || assistantLoading) return
+
+    const userMessage = { role: 'user', content: prompt }
+    const conversation = [...assistantMessages, userMessage]
+    setAssistantMessages(conversation)
+    setAssistantInput('')
+    setAssistantLoading(true)
+    setAssistantError('')
+    try {
+      const response = await fetch('/api/assistant/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          messages: conversation.slice(-16).map(({ role, content }) => ({ role, content })),
+          context: { tasks, events, settings, planned_blocks: plannedBlocks },
+        }),
+      })
+      const data = await response.json()
+      if (!response.ok) {
+        const detail = Array.isArray(data.detail)
+          ? data.detail.map((issue) => issue?.msg).filter(Boolean).join('; ')
+          : data.detail
+        throw new Error(typeof detail === 'string' && detail ? detail : 'Не удалось получить ответ помощника')
+      }
+      setAssistantMessages((current) => [
+        ...current,
+        {
+          role: 'assistant',
+          content: data.message,
+          proposals: data.proposals.map((proposal) => ({ ...proposal, status: 'pending', error: '' })),
+        },
+      ])
+    } catch (error) {
+      const message = error.message || 'Не удалось связаться с AI'
+      setAssistantError(message)
+      setAssistantMessages((current) => [...current, { role: 'assistant', content: `Не удалось выполнить запрос: ${message}`, proposals: [] }])
+    } finally {
+      setAssistantLoading(false)
+    }
+  }
+
+  const handleStartNewChat = () => {
+    if (assistantLoading) return
+    setAssistantMessages(createInitialAssistantMessages())
+    setAssistantInput('')
+    setAssistantError('')
+  }
+
+  const updateProposalStatus = (proposalId, status, error = '') => {
+    setAssistantMessages((current) => current.map((message) => ({
+      ...message,
+      proposals: message.proposals?.map((proposal) => (
+        proposal.id === proposalId ? { ...proposal, status, error } : proposal
+      )),
+    })))
+  }
+
+  const handleConfirmProposal = async (proposal) => {
+    updateProposalStatus(proposal.id, 'applying')
+    try {
+      const response = await fetch('/api/assistant/actions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ action: proposal.action, arguments: proposal.arguments }),
+      })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Не удалось выполнить действие')
+
+      if (proposal.action === 'add_task') {
+        setTasks((current) => [...current, data.task])
+      } else if (proposal.action === 'mark_task_done') {
+        setTasks((current) => current.map((task) => (
+          task.id === data.task_id ? { ...task, done: true } : task
+        )))
+      } else if (proposal.action === 'delete_task') {
+        setTasks((current) => current.filter((task) => task.id !== data.task_id))
+      } else if (proposal.action === 'add_recurring_event') {
+        setEvents((current) => [...current, data.event])
+        setScheduleCompleted(false)
+      } else if (proposal.action === 'delete_planned_block') {
+        setPlannedBlocks((current) => current.filter((block) => block.id !== data.block_id))
+        setPlannedBlocksError('')
+      } else if (proposal.action === 'edit_settings') {
+        setSettings(data.settings)
+      } else if (proposal.action === 'set_weekly_plan') {
+        const blocksResponse = await fetch('/api/planned-blocks', { credentials: 'include' })
+        const blocksData = await blocksResponse.json()
+        if (!blocksResponse.ok) {
+          const error = new Error(blocksData.detail || 'План сохранён, но не удалось его загрузить')
+          setPlannedBlocksError(error.message)
+          throw error
+        }
+        setPlannedBlocks(blocksData.blocks)
+        setPlannedBlocksOwner(user.username)
+        setPlannedBlocksError('')
+      }
+
+      updateProposalStatus(proposal.id, 'done')
+    } catch (error) {
+      updateProposalStatus(proposal.id, 'error', error.message || 'Не удалось выполнить действие')
+    }
+  }
+
+  const handleDismissProposal = (proposalId) => updateProposalStatus(proposalId, 'dismissed')
+
+  const handleAddTask = (draft, setDraft) => {
+    if (!draft.title.trim()) return
+    const durationMinutes = Number(draft.duration)
+    const deadlineDate = dateFromKey(draft.deadline_date)
+    const startTime = draft.start_time || null
+    if (
+      !Number.isInteger(durationMinutes)
+      || durationMinutes < 1
+      || durationMinutes > 1440
+      || Number.isNaN(deadlineDate.getTime())
+      || dateKey(deadlineDate) !== draft.deadline_date
+      || draft.deadline_date < todayKey
+      || (startTime !== null && !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(startTime))
+    ) return
+
+    const newTask = {
+      id: Math.max(0, ...tasks.map((task) => task.id)) + 1,
+      title: draft.title.trim(),
+      duration: `${durationMinutes} мин`,
+      deadline: weekdayForDate(deadlineDate),
+      deadline_date: draft.deadline_date,
+      start_time: startTime,
+      done: false,
+    }
+
+    setTasks((current) => [newTask, ...current])
+    setDraft(createTaskDraft())
+  }
+
+  const handleToggleTask = (taskId) => {
+    setTasks((current) => current.map((task) => (
+      task.id === taskId ? { ...task, done: !task.done } : task
+    )))
+  }
+
+  const handleDeleteTask = (taskId) => {
+    setTasks((current) => current.filter((task) => task.id !== taskId))
+  }
+
+  const handleOpenWeeklySchedule = () => {
+    setPage('schedule')
+    setScheduleEditorOpen(true)
+  }
+
+  useEffect(() => {
+    if (page === 'schedule' && scheduleEditorOpen) {
+      scheduleEditorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }
+  }, [page, scheduleEditorOpen])
+
+  const handleSaveSettings = async (event) => {
+    event.preventDefault()
+    if (settingsOwner !== user.username || settingsStatus !== 'saved') return
+    setSettingsStatus('saving')
+    setSettingsError('')
+    try {
+      const response = await fetch('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(settings),
+      })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Не удалось сохранить настройки')
+      setSettingsStatus('saved')
+    } catch (error) {
+      setSettingsError(error.message || 'Не удалось сохранить настройки')
+      setSettingsStatus('error')
+    }
+  }
+
+  const handleSaveSleepLog = async (event) => {
+    event.preventDefault()
+    if (sleepLogsOwner !== user.username || sleepLogsStatus !== 'saved') return
+
+    setSleepLogsStatus('saving')
+    setSleepLogsError('')
+    try {
+      const response = await fetch('/api/sleep-logs', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ date: sleepLogDraft.date, hours: Number(sleepLogDraft.hours) }),
+      })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Не удалось сохранить запись сна')
+      setSleepLogs((current) => [
+        ...current.filter((log) => log.date !== data.date),
+        { date: data.date, hours: data.hours },
+      ].sort((left, right) => left.date.localeCompare(right.date)))
+      setSleepLogsStatus('saved')
+    } catch (error) {
+      setSleepLogsError(error.message || 'Не удалось сохранить запись сна')
+      setSleepLogsStatus('error')
+    }
+  }
+
+  const persistEvents = async (nextEvents) => {
+    if (eventsOwner !== user.username || eventsStatus !== 'saved') return
+    setEventsStatus('saving')
+    setEventsError('')
+    try {
+      const response = await fetch('/api/recurring-events', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ events: nextEvents }),
+      })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Не удалось сохранить события')
+      setEvents(nextEvents)
+      setEventsStatus('saved')
+      setScheduleCompleted(false)
+      return true
+    } catch (error) {
+      setEventsError(error.message || 'Не удалось сохранить события')
+      setEventsStatus('error')
+      return false
+    }
+  }
+
+  const handleAddRecurringEvent = async (event) => {
+    event.preventDefault()
+    if (!eventDraft.title.trim() || eventDraft.weekdays.length === 0) {
+      setEventsError('Укажите название события и хотя бы один день недели')
+      return
+    }
+    if (eventDraft.start === eventDraft.end || (eventDraft.category !== 'sleep' && eventDraft.end <= eventDraft.start)) {
+      setEventsError('Укажите корректное время начала и окончания')
+      return
+    }
+
+    const newEvent = {
+      ...eventDraft,
+      id: Math.max(0, ...events.map((item) => item.id)) + 1,
+      title: eventDraft.title.trim(),
+    }
+    if (await persistEvents([...events, newEvent])) {
+      setEventDraft(createEventDraft())
+    }
+  }
+
+  const handleDeleteEvent = async (eventId) => {
+    await persistEvents(events.filter((event) => event.id !== eventId))
+  }
+
+  const handleCompleteSchedule = async () => {
+    if (
+      eventsOwner !== user.username
+      || eventsStatus !== 'saved'
+      || scheduleCompletionOwner !== user.username
+    ) return
+    setScheduleCompletionSaving(true)
+    setScheduleCompletionError('')
+    try {
+      const response = await fetch('/api/schedule-completion', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ completed: true }),
+      })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Не удалось отметить расписание готовым')
+      setScheduleCompleted(data.completed)
+      setScheduleEditorOpen(false)
+      setScheduleCompletionConfirmOpen(false)
+    } catch (error) {
+      setScheduleCompletionError(error.message || 'Не удалось отметить расписание готовым')
+    } finally {
+      setScheduleCompletionSaving(false)
+    }
+  }
+
+  const handleDeletePlannedBlock = async (blockId) => {
+    if (plannedBlocksOwner !== user.username) return
+    setPlannedBlocksError('')
+    try {
+      const response = await fetch(`/api/planned-blocks/${blockId}`, {
+        method: 'DELETE',
+        credentials: 'include',
+      })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Не удалось удалить блок расписания')
+      setPlannedBlocks((current) => current.filter((block) => block.id !== data.block_id))
+    } catch (error) {
+      setPlannedBlocksError(error.message || 'Не удалось удалить блок расписания')
+    }
+  }
+
+  const handleAuthenticated = (authenticatedUser) => {
+    setTasks([])
+    setScheduleCompleted(false)
+    setScheduleCompletionOwner(null)
+    setScheduleCompletionError('')
+    setScheduleCompletionSaving(false)
+    setEventDraft(createEventDraft())
+    setScheduleEditorOpen(false)
+    setScheduleOwner(null)
+    setScheduleStatus('loading')
+    setScheduleError('')
+    setScheduleErrorOwner(null)
+    setSettings(createDefaultSettings())
+    setSettingsOwner(null)
+    setSettingsStatus('loading')
+    setSettingsError('')
+    setEvents([])
+    setEventsOwner(null)
+    setEventsStatus('loading')
+    setEventsError('')
+    setPlannedBlocks([])
+    setPlannedBlocksOwner(null)
+    setPlannedBlocksError('')
+    setSleepLogs([])
+    setSleepLogsOwner(null)
+    setSleepLogsStatus('loading')
+    setSleepLogsError('')
+    setAssistantMessages(createInitialAssistantMessages())
+    setUser(authenticatedUser)
+    setOnboardingOpen(authenticatedUser.onboarding_completed === false)
+  }
+
+  const handleLogout = async () => {
+    try {
+      const response = await fetch('/api/logout', { method: 'POST', credentials: 'include' })
+      if (!response.ok) throw new Error('Не удалось завершить сессию')
+      setUser(null)
+      setTasks([])
+      setScheduleCompleted(false)
+      setScheduleCompletionOwner(null)
+      setScheduleCompletionError('')
+      setScheduleCompletionSaving(false)
+      setEventDraft(createEventDraft())
+      setScheduleEditorOpen(false)
+      setScheduleOwner(null)
+      setScheduleStatus('loading')
+      setScheduleError('')
+      setScheduleErrorOwner(null)
+      setSettings(createDefaultSettings())
+      setSettingsOwner(null)
+      setSettingsStatus('loading')
+      setSettingsError('')
+      setEvents([])
+      setEventsOwner(null)
+      setEventsStatus('loading')
+      setEventsError('')
+      setPlannedBlocks([])
+      setPlannedBlocksOwner(null)
+      setPlannedBlocksError('')
+      setSleepLogs([])
+      setSleepLogsOwner(null)
+      setSleepLogsStatus('loading')
+      setSleepLogsError('')
+      setAssistantMessages([])
+      setAssistantError('')
+      setOnboardingOpen(false)
+      setPage('home')
+    } catch {
+      setAuthError('Не удалось завершить сессию. Проверьте подключение к серверу.')
+    }
+  }
+
+  if (authLoading) {
+    return <main className="auth-screen"><p className="auth-loading">Проверяем сессию…</p></main>
+  }
+
+  if (!user) {
+    return <AuthScreen onAuthenticated={handleAuthenticated} initialError={authError} />
+  }
+
+  return (
+    <div className="app-shell">
+      {page === 'calendar' && calendarDayOpen && (
+        <div
+          className="calendar-day-backdrop"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setCalendarDayOpen(false)
+          }}
+        >
+          <section className="calendar-day-dialog" role="dialog" aria-modal="true" aria-labelledby="calendar-day-title">
+            <header className="calendar-day-header">
+              <div>
+                <span className="eyebrow">План на день</span>
+                <h2 id="calendar-day-title">
+                  {calendarDate.toLocaleDateString('ru-RU', {
+                    weekday: 'long',
+                    day: 'numeric',
+                    month: 'long',
+                    year: 'numeric',
+                  })}
+                </h2>
+              </div>
+              <button
+                className="ghost-btn"
+                type="button"
+                aria-label="Закрыть список событий"
+                onClick={() => setCalendarDayOpen(false)}
+              >
+                ×
+              </button>
+            </header>
+            <div className="calendar-day-list">
+              {selectedDayBlocks.length === 0 ? (
+                <p className="empty-events">На эту дату записей нет.</p>
+              ) : (
+                selectedDayBlocks.map((block) => (
+                  <article
+                    className={`calendar-day-event ${categoryStyles[block.category]}`}
+                    key={`${block.isTask ? 'task' : block.isPlanned ? 'plan' : 'event'}-${block.id}`}
+                  >
+                    <div className="calendar-day-time">
+                      <strong>{block.isTask ? block.start || 'Время не указано' : block.start}</strong>
+                      <span>{block.isTask ? block.duration : block.end}</span>
+                    </div>
+                    <div>
+                      <strong>{block.title}</strong>
+                      <span>{block.isTask ? (block.done ? 'Задача выполнена' : 'Задача') : block.isPlanned ? 'План' : eventCategories[block.category]}</span>
+                    </div>
+                  </article>
+                ))
+              )}
+            </div>
+          </section>
+        </div>
+      )}
+      {scheduleCompletionConfirmOpen && (
+        <div
+          className="calendar-day-backdrop"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !scheduleCompletionSaving) {
+              setScheduleCompletionConfirmOpen(false)
+            }
+          }}
+        >
+          <section
+            className="calendar-day-dialog schedule-completion-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="schedule-completion-title"
+          >
+            <header className="calendar-day-header">
+              <div>
+                <span className="eyebrow">Подтверждение</span>
+                <h2 id="schedule-completion-title">Расписание заполнено?</h2>
+              </div>
+            </header>
+            <p className="schedule-completion-copy">
+              После подтверждения раздел «События недели» и кнопка составления расписания скроются.
+              Проверьте, что вы добавили всё необходимое.
+            </p>
+            {scheduleCompletionError && (
+              <p className="schedule-error" role="alert">{scheduleCompletionError}</p>
+            )}
+            <div className="schedule-completion-actions">
+              <button
+                className="ghost-btn"
+                type="button"
+                disabled={scheduleCompletionSaving}
+                onClick={() => setScheduleCompletionConfirmOpen(false)}
+              >
+                Отмена
+              </button>
+              <button
+                className="primary-btn"
+                type="button"
+                disabled={scheduleCompletionSaving}
+                onClick={() => void handleCompleteSchedule()}
+              >
+                {scheduleCompletionSaving ? 'Сохраняем…' : 'Да, расписание готово'}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+      {onboardingOpen && (
+        <OnboardingModal
+          onComplete={(startSchedule) => {
+            if (startSchedule) {
+              setPage('schedule')
+              setScheduleEditorOpen(true)
+            }
+            setOnboardingOpen(false)
+          }}
+        />
+      )}
+      <aside className="sidebar">
+        <div className="brand">
+          <div className="brand-mark">S</div>
+          <span>Smart Time</span>
+        </div>
+
+        <nav className="nav">
+          {Object.entries(pageLabels).map(([key, label]) => (
+            <button
+              key={key}
+              className={`nav-item ${page === key ? 'active' : ''}`}
+              aria-current={page === key ? 'page' : undefined}
+              onClick={() => {
+                setPage(key)
+                if (key === 'schedule') setScheduleEditorOpen(true)
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </nav>
+
+        <div className="user-box">
+          <div className="avatar">{user.username.slice(0, 1).toUpperCase()}</div>
+          <div>
+            <strong>{user.username}</strong>
+            <button className="logout-btn" onClick={handleLogout}>Выйти</button>
+          </div>
+        </div>
+      </aside>
+
+      <main className="main-panel">
+        <header className="topbar">
+          <div>
+            <span className="eyebrow">{page === 'settings' ? 'Профиль' : 'Планирование'}</span>
+            <h1>{page === 'home' ? 'Сегодня' : pageLabels[page]}</h1>
+          </div>
+          {['home', 'schedule', 'calendar'].includes(page)
+            && scheduleCompletionOwner === user.username
+            && !scheduleCompleted
+            && <div className="topbar-actions">
+            <button className="primary-btn" onClick={handleOpenWeeklySchedule}>Составить расписание</button>
+          </div>}
+        </header>
+
+        {page === 'settings' ? (
+          <section className="settings-panel glass">
+            <div className="panel-header">
+              <h3>Настройки пользователя</h3>
+              <span className={`save-status ${settingsStatus}`} role="status">
+                {settingsStatus === 'loading' ? 'Загрузка…' : settingsStatus === 'saving' ? 'Сохранение…' : settingsStatus === 'saved' ? 'Сохранено' : 'Ошибка'}
+              </span>
+            </div>
+            {settingsError && <p className="schedule-error" role="alert">{settingsError}</p>}
+            <form className="settings-form" onSubmit={handleSaveSettings}>
+              <label>
+                Часовой пояс (IANA)
+                <input
+                  type="text"
+                  required
+                  maxLength={64}
+                  placeholder="Например, Europe/Moscow"
+                  value={settings.timezone}
+                  onChange={(event) => setSettings((current) => ({ ...current, timezone: event.target.value }))}
+                />
+              </label>
+
+              <label>
+                Предпочтительное время для занятий
+                <select
+                  value={settings.preferred_study_time}
+                  onChange={(event) => setSettings((current) => ({ ...current, preferred_study_time: event.target.value }))}
+                >
+                  <option value="morning">Утром</option>
+                  <option value="day">Днём</option>
+                  <option value="evening">Вечером</option>
+                  <option value="any">Без предпочтений</option>
+                </select>
+              </label>
+
+              <label>
+                Желаемая учебная нагрузка
+                <select
+                  value={settings.preferred_workload}
+                  onChange={(event) => setSettings((current) => ({ ...current, preferred_workload: event.target.value }))}
+                >
+                  <option value="low">Спокойная</option>
+                  <option value="medium">Умеренная</option>
+                  <option value="high">Интенсивная</option>
+                </select>
+              </label>
+
+              <label>
+                Гибкость расписания
+                <select
+                  value={settings.schedule_flexibility}
+                  onChange={(event) => setSettings((current) => ({ ...current, schedule_flexibility: event.target.value }))}
+                >
+                  <option value="low">Низкая — переносить задачи только при необходимости</option>
+                  <option value="medium">Средняя — можно переносить, сохраняя первоначальный план</option>
+                  <option value="high">Высокая — можно свободно менять время задач</option>
+                </select>
+              </label>
+
+              <label>
+                Пожелания к планированию
+                <textarea
+                  maxLength={1000}
+                  rows={4}
+                  placeholder="Например: не ставить сложные задачи поздно вечером"
+                  value={settings.planning_notes}
+                  onChange={(event) => setSettings((current) => ({ ...current, planning_notes: event.target.value }))}
+                />
+              </label>
+
+              <button className="primary-btn" type="submit" disabled={settingsOwner !== user.username || settingsStatus !== 'saved'}>
+                Сохранить настройки
+              </button>
+            </form>
+          </section>
+        ) : (
+          <>
+        <div className={`content-grid ${page === 'home' ? 'content-grid-home' : 'content-grid-single'}`}>
+          {(page === 'home' || page === 'schedule' || page === 'calendar') && <section className="schedule-panel glass">
+            <div className="section-head">
+              <h2>{page === 'home' ? 'Расписание на сегодня' : page === 'calendar' ? 'Календарь месяца' : 'Расписание на неделю'}</h2>
+              <span className={`save-status ${eventsStatus}`} role="status">
+                {eventsStatus === 'loading' ? 'Загрузка…' : eventsStatus === 'saving' ? 'Сохранение…' : eventsStatus === 'saved' ? 'Сохранено' : 'Ошибка'}
+              </span>
+            </div>
+
+            {page === 'home' ? (
+              <div className="calendar-agenda home-agenda">
+                <h3>{todayDate.toLocaleDateString('ru-RU', { weekday: 'long', day: 'numeric', month: 'long' })}</h3>
+                {todayBlocks.length === 0 && <p className="empty-events">На сегодня нет задач и событий.</p>}
+                {todayBlocks.map((block) => (
+                  <article key={`${block.isTask ? 'task' : block.isPlanned ? 'plan' : 'event'}-${block.id}`} className="schedule-item">
+                    <div className="schedule-time">
+                      <strong>{block.isTask ? block.start || 'Задача' : block.start}</strong>
+                      <span>{block.isTask ? block.duration : block.end}</span>
+                    </div>
+                    <div className={`block ${categoryStyles[block.category]} ${block.isTask && block.done ? 'completed' : ''}`}>
+                      <strong>{block.title}</strong>
+                      <span>{block.isTask ? (block.done ? 'Задача выполнена' : 'Задача') : block.isPlanned ? 'План' : eventCategories[block.category]}</span>
+                      <div className="event-actions">
+                        <button
+                          type="button"
+                          disabled={block.isTask
+                            ? scheduleOwner !== user.username || scheduleStatus !== 'saved'
+                            : block.isPlanned
+                              ? plannedBlocksOwner !== user.username
+                              : eventsOwner !== user.username || eventsStatus !== 'saved'}
+                          onClick={() => {
+                            if (block.isTask) handleDeleteTask(block.id)
+                            else if (block.isPlanned) void handleDeletePlannedBlock(block.id)
+                            else void handleDeleteEvent(block.id)
+                          }}
+                        >
+                          Удалить
+                        </button>
+                      </div>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            ) : page === 'calendar' ? (
+              <>
+                <div className="calendar-toolbar">
+                  <button
+                    className="ghost-btn"
+                    type="button"
+                    aria-label="Предыдущий месяц"
+                    onClick={() => {
+                      const month = new Date(calendarMonth.getFullYear(), calendarMonth.getMonth() - 1, 1)
+                      setCalendarMonth(month)
+                      setCalendarDate(month)
+                    }}
+                  >
+                    ←
+                  </button>
+                  <h3>{monthLabel}</h3>
+                  <button
+                    className="ghost-btn"
+                    type="button"
+                    aria-label="Следующий месяц"
+                    onClick={() => {
+                      const month = new Date(calendarMonth.getFullYear(), calendarMonth.getMonth() + 1, 1)
+                      setCalendarMonth(month)
+                      setCalendarDate(month)
+                    }}
+                  >
+                    →
+                  </button>
+                </div>
+                <div className="month-grid" role="grid" aria-label={`Календарь: ${monthLabel}`}>
+                  {weekDays.map((day) => <span className="month-weekday" key={day}>{day}</span>)}
+                  {monthDays.map((date) => {
+                    const key = dateKey(date)
+                    const dayBlocks = getBlocksForDate(date, events, plannedBlocks, tasks)
+                    const dayEntries = dayBlocks.map((block) => ({ kind: 'event', block }))
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        role="gridcell"
+                        aria-pressed={key === dateKey(calendarDate)}
+                        aria-label={`${date.toLocaleDateString('ru-RU')}, записей: ${dayBlocks.length}`}
+                        className={`month-day ${date.getMonth() !== calendarMonth.getMonth() ? 'outside-month' : ''} ${key === dateKey(calendarDate) ? 'selected' : ''}`}
+                        onClick={() => {
+                          setCalendarDate(date)
+                          setCalendarDayOpen(true)
+                        }}
+                      >
+                        <span className="month-day-number">{date.getDate()}</span>
+                        <span className="month-day-events">
+                          {dayEntries.slice(0, 2).map((entry) => (
+                            <span className={`month-event ${categoryStyles[entry.block.category]}`} key={`${entry.block.isTask ? 'task' : entry.block.isPlanned ? 'plan' : 'event'}-${entry.block.id}`}>
+                              {entry.block.start ? `${entry.block.start} ` : ''}{entry.block.title}
+                            </span>
+                          ))}
+                          {dayEntries.length > 2 && <span className="month-more">+{dayEntries.length - 2} ещё</span>}
+                        </span>
+                      </button>
+                    )
+                  })}
+                </div>
+                <p className="calendar-hint">Нажмите на дату, чтобы открыть список всех записей этого дня.</p>
+              </>
+            ) : (
+              <div className="week-grid">
+                {weekDates.map((date) => {
+                  const dayBlocks = getBlocksForDate(date, events, plannedBlocks, tasks)
+                  return (
+                    <section className="week-day" key={dateKey(date)}>
+                      <h3>
+                        <span>{date.toLocaleDateString('ru-RU', { weekday: 'long' })}</span>
+                        <time dateTime={dateKey(date)}>
+                          {date.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' })}
+                        </time>
+                      </h3>
+                      {dayBlocks.length === 0 && (
+                        <p className="week-empty">Нет задач и событий</p>
+                      )}
+                      {dayBlocks.map((block) => (
+                        <article
+                          key={`${block.isTask ? 'task' : block.isPlanned ? 'plan' : 'event'}-${block.id}`}
+                          className={`week-event ${categoryStyles[block.category]} ${block.isTask && block.done ? 'completed' : ''}`}
+                        >
+                          <span className="week-event-time">
+                            {block.isTask
+                              ? `${block.start || 'Время не указано'} · ${block.duration}`
+                              : `${block.start}–${block.end}`}
+                          </span>
+                          <strong>{block.title}</strong>
+                          <span className="week-event-type">
+                            {block.isTask ? (block.done ? 'Задача выполнена' : 'Задача') : block.isPlanned ? 'План' : eventCategories[block.category]}
+                          </span>
+                          <div className="event-actions">
+                            <button
+                              type="button"
+                              disabled={block.isTask
+                                ? scheduleOwner !== user.username || scheduleStatus !== 'saved'
+                                : block.isPlanned
+                                  ? plannedBlocksOwner !== user.username
+                                  : eventsOwner !== user.username || eventsStatus !== 'saved'}
+                              onClick={() => {
+                                if (block.isTask) handleDeleteTask(block.id)
+                                else if (block.isPlanned) void handleDeletePlannedBlock(block.id)
+                                else void handleDeleteEvent(block.id)
+                              }}
+                            >
+                              Удалить
+                            </button>
+                          </div>
+                        </article>
+                      ))}
+                    </section>
+                  )
+                })}
+              </div>
+            )}
+
+            {(eventsError || plannedBlocksError) && <p className="schedule-error" role="alert">{eventsError || plannedBlocksError}</p>}
+          </section>}
+
+          {page === 'home' && <aside className="assistant-panel glass">
+            <div className="assistant-header">
+              <div className="assistant-title">
+                <span className="chip">AI</span>
+                <h2>AI-агент</h2>
+              </div>
+              <div className="assistant-header-actions">
+                <button
+                  className="ghost-btn small"
+                  type="button"
+                  disabled={assistantLoading}
+                  onClick={handleStartNewChat}
+                >
+                  Новый чат
+                </button>
+                <div className="bot-avatar">◌</div>
+              </div>
+            </div>
+
+            <div className="chat-box" ref={chatBoxRef}>
+              {assistantMessages.map((message, index) => (
+                <div key={`${message.role}-${index}`} className={`chat-message ${message.role}`}>
+                  <div className={`message ${message.role} ${message.role === 'assistant' ? 'strong' : ''}`}>
+                    {message.content}
+                  </div>
+                  {message.proposals?.map((proposal) => (
+                    <div className="proposal-card" key={proposal.id}>
+                      <p>{describeProposal(proposal, tasks, plannedBlocks)}</p>
+                      {proposal.status === 'pending' && (
+                        <div className="proposal-actions">
+                          <button className="primary-btn" type="button" onClick={() => handleConfirmProposal(proposal)}>Подтвердить</button>
+                          <button className="ghost-btn" type="button" onClick={() => handleDismissProposal(proposal.id)}>Отклонить</button>
+                        </div>
+                      )}
+                      {proposal.status === 'applying' && <span className="proposal-status">Выполняю…</span>}
+                      {proposal.status === 'done' && <span className="proposal-status success">Готово, сохранено</span>}
+                      {proposal.status === 'dismissed' && <span className="proposal-status">Отклонено</span>}
+                      {proposal.status === 'error' && <p className="schedule-error" role="alert">{proposal.error}</p>}
+                    </div>
+                  ))}
+                </div>
+              ))}
+              {assistantLoading && <div className="message bot">Думаю…</div>}
+            </div>
+
+            <div className="quick-actions">
+              {quickMentions.map((text) => (
+                <button key={text} className="quick-btn" disabled={assistantLoading} onClick={() => void handleSendAssistantMessage(text)}>
+                  {text}
+                </button>
+              ))}
+            </div>
+
+            {assistantError && <p className="schedule-error assistant-error" role="alert">{assistantError}</p>}
+            <form className="input-row" onSubmit={(event) => {
+              event.preventDefault()
+              void handleSendAssistantMessage()
+            }}>
+              <input
+                type="text"
+                placeholder="Напишите сообщение..."
+                value={assistantInput}
+                maxLength={4000}
+                disabled={assistantLoading || scheduleOwner !== user.username || settingsOwner !== user.username || eventsOwner !== user.username || plannedBlocksOwner !== user.username}
+                onChange={(event) => setAssistantInput(event.target.value)}
+              />
+              <button className="send-btn" type="submit" disabled={assistantLoading || !assistantInput.trim()}>➤</button>
+            </form>
+          </aside>}
+        </div>
+
+        {page === 'analytics' && <div className="bottom-grid bottom-grid-single">
+          {page === 'analytics' && <section className="metrics-panel analytics-panel glass">
+            <div className="panel-header">
+              <h3>Аналитика</h3>
+            </div>
+
+            <div className="stats">
+              <div className="stat-box">
+                <span>Всего задач</span>
+                <strong>{taskStats.total}</strong>
+              </div>
+              <div className="stat-box">
+                <span>Осталось выполнить</span>
+                <strong>{taskStats.remaining}</strong>
+              </div>
+              <div className="stat-box">
+                <span>Выполнено</span>
+                <strong>{taskStats.completed}</strong>
+              </div>
+              <div className="stat-box">
+                <span>Занято в расписании за неделю</span>
+                <strong>
+                  {scheduleDataReady
+                    ? `${(weeklyCommitmentMinutes / 60).toLocaleString('ru-RU', { maximumFractionDigits: 1 })} ч`
+                    : scheduleDataError ? 'Недоступно' : 'Загрузка…'}
+                </strong>
+              </div>
+              <div className="stat-box">
+                <span>Свободно за неделю</span>
+                <strong>
+                  {scheduleDataReady
+                    ? `${weeklyFreeHours.toLocaleString('ru-RU', { maximumFractionDigits: 1 })} ч`
+                    : scheduleDataError ? 'Недоступно' : 'Загрузка…'}
+                </strong>
+              </div>
+            </div>
+
+            {scheduleDataError && <p className="schedule-error" role="alert">{scheduleDataError}</p>}
+            <p className="analytics-note">
+              Свободное время рассчитано по режиму сна, постоянным событиям и плану недели; дорога и незапланированные дела не учитываются.
+            </p>
+
+            <div className="sleep-analytics">
+              <section className="sleep-entry">
+                <div className="panel-header">
+                  <h3>Записать сон</h3>
+                  <span className={`save-status ${sleepLogsStatus}`} role="status">
+                    {sleepLogsStatus === 'loading' ? 'Загрузка…' : sleepLogsStatus === 'saving' ? 'Сохранение…' : sleepLogsStatus === 'saved' ? 'Сохранено' : 'Ошибка'}
+                  </span>
+                </div>
+                {sleepLogsError && <p className="schedule-error" role="alert">{sleepLogsError}</p>}
+                <form className="sleep-form" onSubmit={handleSaveSleepLog}>
+                  <label>
+                    Дата
+                    <input
+                      type="date"
+                      required
+                      min={dateKey(moveDate(todayDate, -364))}
+                      max={todayKey}
+                      value={sleepLogDraft.date}
+                      onChange={(event) => {
+                        const date = event.target.value
+                        const existingLog = sleepLogs.find((log) => log.date === date)
+                        setSleepLogDraft({ date, hours: existingLog ? String(existingLog.hours) : '' })
+                      }}
+                    />
+                  </label>
+                  <label>
+                    Сколько часов спали
+                    <input
+                      type="number"
+                      required
+                      min="0"
+                      max="24"
+                      step="0.5"
+                      placeholder="Например, 7.5"
+                      value={sleepLogDraft.hours}
+                      onChange={(event) => setSleepLogDraft((current) => ({ ...current, hours: event.target.value }))}
+                    />
+                  </label>
+                  <button
+                    className="primary-btn"
+                    type="submit"
+                    disabled={sleepLogsOwner !== user.username || sleepLogsStatus === 'loading' || sleepLogsStatus === 'saving'}
+                  >
+                    Сохранить сон
+                  </button>
+                </form>
+              </section>
+
+              <section className="sleep-summary">
+                <h3>Сон за последние 7 дней</h3>
+                {averageSleepHours === null ? (
+                  <p>Пока нет записей за эту неделю. Добавьте фактическое время сна, чтобы увидеть сравнение с вашим режимом.</p>
+                ) : (
+                  <>
+                    <strong className="sleep-average">{averageSleepHours.toLocaleString('ru-RU', { maximumFractionDigits: 1 })} ч в среднем</strong>
+                    <p>Данные рассчитаны из записей сна за последние 7 дней.</p>
+                    <span className="save-status">Записей: {recentSleepLogs.length} из 7 дней</span>
+                  </>
+                )}
+              </section>
+            </div>
+          </section>}
+        </div>}
+
+        {page === 'schedule' && scheduleEditorOpen && !scheduleCompleted && <section className="recurring-panel glass" ref={scheduleEditorRef}>
+          <div className="panel-header">
+            <h3>События недели</h3>
+            <span className={`save-status ${eventsStatus}`} role="status">
+              {eventsStatus === 'loading' ? 'Загрузка…' : eventsStatus === 'saving' ? 'Сохранение…' : eventsStatus === 'saved' ? 'Сохранено' : 'Ошибка'}
+            </span>
+          </div>
+          <p className="empty-state">Добавьте школу, кружки, сон и подъём. Выберите дни, когда событие повторяется; режим сна и подъёма можно задать отдельно для каждого дня.</p>
+          {eventsError && <p className="schedule-error" role="alert">{eventsError}</p>}
+          {scheduleCompletionError && <p className="schedule-error" role="alert">{scheduleCompletionError}</p>}
+          <form className="event-form" onSubmit={handleAddRecurringEvent}>
+            <label>
+              Название
+              <input
+                type="text"
+                required
+                maxLength={120}
+                placeholder="Например, школа или сон"
+                value={eventDraft.title}
+                onChange={(event) => setEventDraft((current) => ({ ...current, title: event.target.value }))}
+              />
+            </label>
+            <div className="settings-row">
+              <label>
+                Тип события
+                <select
+                  value={eventDraft.category}
+                  onChange={(event) => setEventDraft((current) => ({ ...current, category: event.target.value }))}
+                >
+                  {Object.entries(eventCategories).map(([category, label]) => (
+                    <option key={category} value={category}>{label}</option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Начало
+                <input
+                  type="time"
+                  required
+                  value={eventDraft.start}
+                  onChange={(event) => setEventDraft((current) => ({ ...current, start: event.target.value }))}
+                />
+              </label>
+              <label>
+                Окончание
+                <input
+                  type="time"
+                  required
+                  value={eventDraft.end}
+                  onChange={(event) => setEventDraft((current) => ({ ...current, end: event.target.value }))}
+                />
+              </label>
+            </div>
+            <fieldset className="weekday-picker">
+              <legend>Повторять в дни</legend>
+              <div className="day-switcher">
+                {weekDays.map((day) => (
+                  <button
+                    className={`day-pill ${eventDraft.weekdays.includes(day) ? 'active' : ''}`}
+                    type="button"
+                    key={day}
+                    aria-pressed={eventDraft.weekdays.includes(day)}
+                    onClick={() => setEventDraft((current) => ({
+                      ...current,
+                      weekdays: current.weekdays.includes(day)
+                        ? current.weekdays.filter((item) => item !== day)
+                        : [...current.weekdays, day],
+                    }))}
+                  >
+                    {day}
+                  </button>
+                ))}
+              </div>
+            </fieldset>
+            <div className="event-form-actions">
+              <button className="primary-btn" type="submit" disabled={eventsOwner !== user.username || eventsStatus !== 'saved'}>
+                Добавить событие
+              </button>
+            </div>
+          </form>
+          <div className="schedule-completion">
+            {scheduleCompleted ? (
+              <p className="schedule-completed-message" role="status">Расписание на неделю отмечено как готовое.</p>
+            ) : (
+              <button
+                className="primary-btn"
+                type="button"
+                disabled={
+                  eventsOwner !== user.username
+                  || eventsStatus !== 'saved'
+                  || scheduleCompletionOwner !== user.username
+                  || scheduleCompletionSaving
+                }
+                onClick={() => setScheduleCompletionConfirmOpen(true)}
+              >
+                {scheduleCompletionSaving ? 'Сохраняем…' : 'Всё расписание на неделю готово'}
+              </button>
+            )}
+          </div>
+        </section>}
+
+        {page === 'schedule' && <section className="planner-panel glass quick-task-panel">
+          <div className="panel-header">
+            <h3>Новая задача</h3>
+            <span className={`save-status ${currentScheduleStatus}`} role="status">
+              {currentScheduleStatus === 'loading' ? 'Загрузка…' : currentScheduleStatus === 'saving' ? 'Сохранение…' : currentScheduleStatus === 'saved' ? 'Сохранено' : 'Ошибка сохранения'}
+            </span>
+          </div>
+          {scheduleError && scheduleErrorOwner === user.username && <p className="schedule-error" role="alert">{scheduleError}</p>}
+          <form
+            className="task-form quick-task-form"
+            onSubmit={(event) => {
+              event.preventDefault()
+              handleAddTask(activeTaskDraft, setActiveTaskDraft)
+            }}
+          >
+            <input
+              type="text"
+              value={activeTaskDraft.title}
+              maxLength={200}
+              placeholder="Название задачи"
+              onChange={(event) => setActiveTaskDraft((current) => ({ ...current, title: event.target.value }))}
+            />
+
+            <div className="input-row inline">
+              <div className="duration-input">
+                <input
+                  type="number"
+                  required
+                  min="1"
+                  max="1440"
+                  step="1"
+                  value={activeTaskDraft.duration}
+                  onChange={(event) => setActiveTaskDraft((current) => ({ ...current, duration: event.target.value }))}
+                />
+                <span>мин</span>
+              </div>
+              <input
+                type="date"
+                required
+                min={todayKey}
+                value={activeTaskDraft.deadline_date}
+                onChange={(event) => setActiveTaskDraft((current) => ({ ...current, deadline_date: event.target.value }))}
+              />
+            </div>
+            <label className="task-time-input">
+              Время начала (необязательно)
+              <input
+                type="time"
+                value={activeTaskDraft.start_time}
+                onChange={(event) => setActiveTaskDraft((current) => ({ ...current, start_time: event.target.value }))}
+              />
+            </label>
+
+            <div className="task-actions">
+              <button className="primary-btn" type="submit">Добавить</button>
+            </div>
+          </form>
+
+          <div className="task-list-section">
+            <h3>Список задач</h3>
+            {tasks.length === 0 ? (
+              <p className="empty-state">Пока нет задач. Добавь их выше.</p>
+            ) : (
+              <div className="task-list">
+                {tasks.map((task) => (
+                  <article className={`task-item ${task.done ? 'done' : ''}`} key={task.id}>
+                    <div className="task-main">
+                      <button
+                        className="task-check"
+                        type="button"
+                        aria-label={task.done ? `Вернуть задачу «${task.title}» в список невыполненных` : `Отметить задачу «${task.title}» выполненной`}
+                        onClick={() => handleToggleTask(task.id)}
+                      >
+                        {task.done ? '✓' : ''}
+                      </button>
+                      <div>
+                        <strong>{task.title}</strong>
+                        <small>
+                          {task.duration} · дедлайн {task.deadline_date ? formatDateKey(task.deadline_date) : task.deadline}
+                          {task.start_time ? ` · начало в ${task.start_time}` : ''}
+                        </small>
+                      </div>
+                    </div>
+                    <button
+                      className="task-delete"
+                      type="button"
+                      aria-label={`Удалить задачу «${task.title}»`}
+                      onClick={() => handleDeleteTask(task.id)}
+                    >
+                      Удалить
+                    </button>
+                  </article>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>}
+          </>
+        )}
+      </main>
+    </div>
+  )
+}
+
+export default App

@@ -1,0 +1,516 @@
+import json
+import sqlite3
+import tempfile
+import unittest
+from collections.abc import Generator
+from contextlib import closing, contextmanager
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+import server
+from server import (
+    ASSISTANT_TOOLS,
+    AssistantActionRequest,
+    AssistantChatMessage,
+    AssistantChatRequest,
+    AssistantContext,
+    PlannedBlock,
+    RecurringEvent,
+    RecurringEventUpdate,
+    ScheduleCompletionUpdate,
+    ScheduleTask,
+    UserSettings,
+    WeeklyPlanProposal,
+    _is_task_recommendation_request,
+    _is_vague_near_future_date,
+    _resolve_task_deadline_date,
+    _resolve_task_start_time,
+    apply_assistant_action,
+    assistant_chat,
+)
+
+
+@contextmanager
+def database_connection() -> Generator[sqlite3.Connection, None, None]:
+    with server.connect_db() as connection:
+        yield connection
+
+
+def make_request(message: str, tasks: list[ScheduleTask] | None = None) -> AssistantChatRequest:
+    return AssistantChatRequest(
+        messages=[AssistantChatMessage(role="user", content=message)],
+        context=AssistantContext(
+            tasks=tasks or [],
+            events=[],
+            settings=UserSettings(
+                timezone="UTC",
+                preferred_study_time="any",
+                schedule_flexibility="medium",
+                preferred_workload="medium",
+                planning_notes="",
+            ),
+            planned_blocks=[],
+        ),
+    )
+
+
+class AssistantScheduleTests(unittest.TestCase):
+    def test_empty_schedule_returns_grounded_recommendation_without_calling_model(self) -> None:
+        with (
+            patch("server._get_user_schedule_tasks", return_value=[]),
+            patch("server._gemini_chat_completion") as completion,
+        ):
+            result = assistant_chat(make_request("Что мне сейчас делать?"), {"id": 1})
+
+        self.assertIn("нет невыполненных задач", result["message"])
+        self.assertNotIn("Математика", result["message"])
+        self.assertNotIn("История", result["message"])
+        self.assertNotIn("Физика", result["message"])
+        completion.assert_not_called()
+
+    def test_recommendation_uses_an_actual_pending_task(self) -> None:
+        task = ScheduleTask(
+            id=3,
+            title="Подготовить доклад",
+            duration="40 минут",
+            deadline="Пт",
+            done=False,
+            deadline_date=date(2026, 11, 27),
+        )
+        with patch("server._get_user_schedule_tasks", return_value=[task]):
+            result = assistant_chat(make_request("С чего начать?", [task]), {"id": 1})
+
+        self.assertEqual(
+            result["message"],
+            "Из невыполненных задач начни с «Подготовить доклад»: длительность 40 минут, дедлайн 27.11.2026.",
+        )
+
+    def test_task_context_for_other_ai_requests_comes_from_database(self) -> None:
+        client_task = ScheduleTask(
+            id=1,
+            title="Неактуальная задача",
+            duration="30 минут",
+            deadline="Пн",
+            priority="low",
+            done=False,
+        )
+        completion_result = {"content": "Понял.", "tool_calls": []}
+        with (
+            patch("server._get_user_schedule_tasks", return_value=[]),
+            patch("server._gemini_chat_completion", return_value=completion_result) as completion,
+        ):
+            assistant_chat(make_request("Расскажи о моих настройках.", [client_task]), {"id": 1})
+
+        system_message = completion.call_args.args[0][0]["content"]
+        context_json = system_message.rsplit("Данные пользователя: ", 1)[1]
+        self.assertEqual(json.loads(context_json)["tasks"], [])
+
+    def test_recognizes_common_task_recommendation_phrases(self) -> None:
+        self.assertTrue(_is_task_recommendation_request("Что делать сейчас?"))
+        self.assertTrue(_is_task_recommendation_request("Какую задачу выбрать?"))
+        self.assertFalse(_is_task_recommendation_request("Помоги изменить настройки"))
+
+    def test_resolves_tomorrow_and_numeric_date_followup(self) -> None:
+        today = date(2026, 11, 22)
+        tomorrow_message = [AssistantChatMessage(role="user", content="Добавь задачу на завтрешнее число")]
+        numeric_followup = [
+            AssistantChatMessage(role="user", content="Добавь задачу"),
+            AssistantChatMessage(role="assistant", content="На какой день недели поставить?"),
+            AssistantChatMessage(role="user", content="23"),
+        ]
+
+        self.assertEqual(_resolve_task_deadline_date(tomorrow_message, today), date(2026, 11, 23))
+        self.assertEqual(_resolve_task_deadline_date(numeric_followup, today), date(2026, 11, 23))
+
+    def test_resolves_nearest_hour_to_start_of_current_hour(self) -> None:
+        now = datetime(2026, 11, 28, 20, 14, tzinfo=timezone.utc)
+        messages = [
+            AssistantChatMessage(role="user", content="Добавь задачу «Показ проекта» на ближайший час")
+        ]
+
+        self.assertEqual(_resolve_task_deadline_date(messages, now.date()), now.date())
+        self.assertEqual(_resolve_task_start_time(messages, now), "20:00")
+
+    def test_assistant_overrides_missing_nearest_hour_time(self) -> None:
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                current = cls(2026, 11, 28, 20, 14)
+                return current.replace(tzinfo=tz) if tz else current
+
+        completion_result = {
+            "content": "Предлагаю добавить задачу.",
+            "tool_calls": [
+                {
+                    "function": {
+                        "name": "add_task",
+                        "arguments": json.dumps(
+                            {
+                                "title": "Показ проекта",
+                                "duration": "1 час",
+                                "deadline_date": "2026-11-29",
+                            },
+                            ensure_ascii=False,
+                        ),
+                    }
+                }
+            ],
+        }
+        with (
+            patch("server.ZoneInfo", return_value=timezone.utc),
+            patch("server.datetime", FixedDateTime),
+            patch("server._get_user_schedule_tasks", return_value=[]),
+            patch("server._gemini_chat_completion", return_value=completion_result),
+        ):
+            request = make_request("Добавь задачу «Показ проекта» на ближайший час")
+            result = assistant_chat(request, {"id": 1})
+
+        arguments = result["proposals"][0]["arguments"]
+        self.assertEqual(arguments["deadline_date"], "2026-11-28")
+        self.assertEqual(arguments["start_time"], "20:00")
+
+    def test_assistant_asks_for_exact_date_for_near_future_range(self) -> None:
+        completion_result = {
+            "content": "Предлагаю добавить задачу.",
+            "tool_calls": [
+                {
+                    "function": {
+                        "name": "add_task",
+                        "arguments": json.dumps(
+                            {
+                                "title": "Подготовиться",
+                                "duration": "30 минут",
+                                "deadline_date": "2026-11-29",
+                            },
+                            ensure_ascii=False,
+                        ),
+                    }
+                }
+            ],
+        }
+        with (
+            patch("server.ZoneInfo", return_value=timezone.utc),
+            patch("server._get_user_schedule_tasks", return_value=[]),
+            patch("server._gemini_chat_completion", return_value=completion_result),
+        ):
+            result = assistant_chat(
+                make_request("Добавь задачу «Подготовиться» в ближайшие дни"),
+                {"id": 1},
+            )
+
+        self.assertEqual(result["proposals"], [])
+        self.assertIn("конкретную дату", result["message"])
+
+    def test_near_future_range_requires_an_exact_date(self) -> None:
+        self.assertTrue(_is_vague_near_future_date("Добавь задачу в ближайшие дни"))
+        self.assertTrue(_is_vague_near_future_date("Добавь задачу на этой неделе"))
+        self.assertFalse(_is_vague_near_future_date("Добавь задачу завтра"))
+
+    def test_add_task_tool_requires_exact_date_and_has_no_priority(self) -> None:
+        add_task_tool = next(
+            tool for tool in ASSISTANT_TOOLS
+            if tool["function"]["name"] == "add_task"
+        )["function"]["parameters"]
+
+        self.assertIn("deadline_date", add_task_tool["required"])
+        self.assertNotIn("start_time", add_task_tool["required"])
+        self.assertIn("start_time", add_task_tool["properties"])
+        self.assertNotIn("priority", add_task_tool["properties"])
+        self.assertNotIn("priority", ScheduleTask.model_fields)
+
+    def test_existing_tasks_without_start_time_remain_valid(self) -> None:
+        task = ScheduleTask(
+            id=1,
+            title="Подготовиться",
+            duration="30 мин",
+            deadline="Вс",
+            deadline_date=date(2026, 11, 29),
+            done=False,
+        )
+
+        self.assertIsNone(task.start_time)
+
+    def test_weekly_plan_blocks_use_one_time_dates_and_allow_empty_plan(self) -> None:
+        plan_tool = next(
+            tool for tool in ASSISTANT_TOOLS
+            if tool["function"]["name"] == "set_weekly_plan"
+        )["function"]["parameters"]["properties"]["blocks"]
+
+        self.assertNotIn("minItems", plan_tool)
+        self.assertIn("date", plan_tool["items"]["properties"])
+        self.assertNotIn("day", plan_tool["items"]["properties"])
+        self.assertEqual(WeeklyPlanProposal(blocks=[]).blocks, [])
+
+    def test_assistant_context_keeps_planned_block_ids_for_deletion(self) -> None:
+        request = make_request("Удали мой блок")
+        request.context.planned_blocks = [
+            PlannedBlock(
+                id=7,
+                title="Подготовка",
+                date=date(2026, 11, 30),
+                start="18:00",
+                end="19:00",
+            )
+        ]
+        completion_result = {"content": "Понял.", "tool_calls": []}
+
+        with (
+            patch("server._get_user_schedule_tasks", return_value=[]),
+            patch("server._gemini_chat_completion", return_value=completion_result) as completion,
+        ):
+            assistant_chat(request, {"id": 1})
+
+        system_message = completion.call_args.args[0][0]["content"]
+        context_json = system_message.rsplit("Данные пользователя: ", 1)[1]
+        self.assertEqual(json.loads(context_json)["planned_blocks"][0]["id"], 7)
+
+    def test_sleep_event_can_cross_midnight_but_other_events_cannot(self) -> None:
+        sleep = RecurringEvent(
+            id=1,
+            title="Сон",
+            category="sleep",
+            weekdays=["Пн"],
+            start="22:30",
+            end="07:00",
+        )
+        self.assertEqual(sleep.end, "07:00")
+
+        with self.assertRaises(ValueError):
+            RecurringEvent(
+                id=2,
+                title="Школа",
+                category="lesson",
+                weekdays=["Пн"],
+                start="22:30",
+                end="07:00",
+            )
+
+        with self.assertRaises(ValueError):
+            RecurringEvent(
+                id=3,
+                title="Сон",
+                category="sleep",
+                weekdays=["Пн"],
+                start="22:30",
+                end="22:30",
+            )
+
+    def test_school_is_a_supported_recurring_event_type(self) -> None:
+        school = RecurringEvent(
+            id=1,
+            title="Школа",
+            category="school",
+            weekdays=["Пн"],
+            start="08:00",
+            end="14:00",
+        )
+        event_tool = next(
+            tool for tool in ASSISTANT_TOOLS
+            if tool["function"]["name"] == "add_recurring_event"
+        )["function"]["parameters"]["properties"]["category"]["enum"]
+
+        self.assertEqual(school.category, "school")
+        self.assertIn("school", event_tool)
+        validated_action = server._validate_assistant_action(
+            "add_recurring_event",
+            {
+                "title": "Школа",
+                "category": "school",
+                "weekdays": ["Пн"],
+                "start": "08:00",
+                "end": "14:00",
+            },
+        )
+        self.assertEqual(validated_action["category"], "school")
+
+
+class AssistantScheduleMutationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_directory = tempfile.TemporaryDirectory()
+        self.database_path = Path(self.temp_directory.name) / "test.sqlite3"
+        self.database_patch = patch("server.DATABASE_PATH", self.database_path)
+        self.database_patch.start()
+        server.initialize_database()
+        with database_connection() as connection:
+            connection.execute(
+                "INSERT INTO users (id, username, password_hash, created_at) VALUES (1, ?, ?, ?)",
+                ("planner", "unused", 0),
+            )
+
+    def tearDown(self) -> None:
+        self.database_patch.stop()
+        self.temp_directory.cleanup()
+
+    def test_delete_task_removes_it_instead_of_marking_it_done(self) -> None:
+        tasks = [
+            {"id": 1, "title": "Удалить", "duration": "30 мин", "deadline": "Пн", "done": False},
+            {"id": 2, "title": "Оставить", "duration": "20 мин", "deadline": "Вт", "done": False},
+        ]
+        with database_connection() as connection:
+            connection.execute(
+                "INSERT INTO user_schedule (user_id, tasks_json, updated_at) VALUES (?, ?, ?)",
+                (1, json.dumps(tasks, ensure_ascii=False), 0),
+            )
+
+        result = apply_assistant_action(
+            AssistantActionRequest(action="delete_task", arguments={"task_id": 1}),
+            {"id": 1},
+        )
+
+        with database_connection() as connection:
+            remaining = json.loads(
+                connection.execute(
+                    "SELECT tasks_json FROM user_schedule WHERE user_id = 1"
+                ).fetchone()["tasks_json"]
+            )
+        self.assertEqual(result, {"saved": True, "task_id": 1})
+        self.assertEqual([task["id"] for task in remaining], [2])
+
+    def test_add_task_action_saves_exact_date_and_start_time(self) -> None:
+        result = apply_assistant_action(
+            AssistantActionRequest(
+                action="add_task",
+                arguments={
+                    "title": "Подготовить доклад",
+                    "duration": "30 минут",
+                    "deadline_date": "2026-11-29",
+                    "start_time": "14:00",
+                },
+            ),
+            {"id": 1},
+        )
+
+        with database_connection() as connection:
+            tasks = json.loads(
+                connection.execute(
+                    "SELECT tasks_json FROM user_schedule WHERE user_id = 1"
+                ).fetchone()["tasks_json"]
+            )
+        self.assertEqual(result["task"]["deadline_date"], "2026-11-29")
+        self.assertEqual(result["task"]["start_time"], "14:00")
+        self.assertEqual(tasks[0]["start_time"], "14:00")
+
+    def test_empty_weekly_plan_clears_all_planned_blocks(self) -> None:
+        with database_connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO planned_blocks (user_id, block_id, title, day, start_time, end_time, block_date)
+                VALUES (1, 1, 'Удалить', 'Пн', '18:00', '19:00', ?)
+                """,
+                (date.today().isoformat(),),
+            )
+
+        result = apply_assistant_action(
+            AssistantActionRequest(action="set_weekly_plan", arguments={"blocks": []}),
+            {"id": 1},
+        )
+
+        with database_connection() as connection:
+            count = connection.execute(
+                "SELECT COUNT(*) FROM planned_blocks WHERE user_id = 1"
+            ).fetchone()[0]
+        self.assertEqual(result, {"saved": True, "blocks_count": 0})
+        self.assertEqual(count, 0)
+
+    def test_weekly_plan_keeps_a_block_on_its_exact_date(self) -> None:
+        block_date = date.today() + timedelta(days=3)
+
+        result = apply_assistant_action(
+            AssistantActionRequest(
+                action="set_weekly_plan",
+                arguments={
+                    "blocks": [
+                        {
+                            "title": "Подготовка",
+                            "date": block_date.isoformat(),
+                            "start": "10:00",
+                            "end": "11:00",
+                        }
+                    ]
+                },
+            ),
+            {"id": 1},
+        )
+
+        blocks = server.get_planned_blocks({"id": 1})["blocks"]
+        self.assertEqual(result, {"saved": True, "blocks_count": 1})
+        self.assertEqual(len(blocks), 1)
+        self.assertEqual(blocks[0]["date"], block_date.isoformat())
+        self.assertNotIn("day", blocks[0])
+
+    def test_delete_planned_block_removes_only_the_selected_block(self) -> None:
+        with database_connection() as connection:
+            connection.executemany(
+                """
+                INSERT INTO planned_blocks (user_id, block_id, title, day, start_time, end_time, block_date)
+                VALUES (1, ?, ?, 'Пн', '18:00', '19:00', ?)
+                """,
+                [(1, "Удалить", date.today().isoformat()), (2, "Оставить", date.today().isoformat())],
+            )
+
+        result = apply_assistant_action(
+            AssistantActionRequest(action="delete_planned_block", arguments={"block_id": 1}),
+            {"id": 1},
+        )
+
+        with database_connection() as connection:
+            remaining = connection.execute(
+                "SELECT block_id FROM planned_blocks WHERE user_id = 1"
+            ).fetchall()
+        self.assertEqual(result, {"saved": True, "block_id": 1})
+        self.assertEqual([row["block_id"] for row in remaining], [2])
+
+    def test_schedule_completion_persists_and_event_changes_reset_it(self) -> None:
+        self.assertEqual(server.get_schedule_completion({"id": 1}), {"completed": False})
+
+        result = server.update_schedule_completion(
+            ScheduleCompletionUpdate(completed=True),
+            {"id": 1},
+        )
+        self.assertEqual(result, {"completed": True})
+        self.assertEqual(server.get_schedule_completion({"id": 1}), {"completed": True})
+
+        server.save_recurring_events(RecurringEventUpdate(events=[]), {"id": 1})
+        self.assertEqual(server.get_schedule_completion({"id": 1}), {"completed": False})
+
+
+class PlannedBlockMigrationTests(unittest.TestCase):
+    def test_legacy_weekday_plan_is_migrated_to_one_upcoming_date(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database_path = Path(temporary_directory) / "legacy.sqlite3"
+            with closing(sqlite3.connect(database_path)) as connection, connection:
+                connection.execute(
+                    """
+                    CREATE TABLE planned_blocks (
+                        user_id INTEGER NOT NULL,
+                        block_id INTEGER NOT NULL,
+                        title TEXT NOT NULL,
+                        day TEXT NOT NULL,
+                        start_time TEXT NOT NULL,
+                        end_time TEXT NOT NULL,
+                        PRIMARY KEY (user_id, block_id)
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    INSERT INTO planned_blocks (user_id, block_id, title, day, start_time, end_time)
+                    VALUES (1, 1, 'Математика', 'Пн', '18:00', '19:00')
+                    """
+                )
+
+            with patch("server.DATABASE_PATH", database_path):
+                server.initialize_database()
+                today = date.today()
+                expected_date = today + timedelta(days=(0 - today.weekday()) % 7)
+                with database_connection() as connection:
+                    migrated_date = connection.execute(
+                        "SELECT block_date FROM planned_blocks WHERE user_id = 1 AND block_id = 1"
+                    ).fetchone()["block_date"]
+
+            self.assertEqual(migrated_date, expected_date.isoformat())
+
+
+if __name__ == "__main__":
+    unittest.main()
