@@ -48,6 +48,11 @@ app = FastAPI(title="Lunik authentication API", lifespan=lifespan)
 FRONTEND_DIST = BASE_DIR.parent / "frontend" / "dist"
 
 
+@app.get("/api/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
 class Credentials(BaseModel):
     username: str = Field(min_length=3, max_length=32)
     password: str = Field(min_length=12, max_length=128)
