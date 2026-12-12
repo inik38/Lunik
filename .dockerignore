@@ -1,0 +1,36 @@
+# Git & editor metadata
+.git
+.gitignore
+.github
+.DS_Store
+.vscode
+.idea
+
+# Local environment & secrets (never bake into image)
+.env
+.env.*
+!.env.example
+backend/.env
+backend/.env.*
+
+# Python caches & virtual environments
+__pycache__
+*.pyc
+*.pyo
+.venv
+backend/.venv
+venv
+env
+.pytest_cache
+
+# Node / frontend build artifacts (rebuilt cleanly inside Docker)
+node_modules
+frontend/node_modules
+frontend/dist
+
+# Persistent student runtime data (mounted as host volume at /app/data)
+data
+backend/data
+*.db
+*.sqlite
+*.sqlite3
