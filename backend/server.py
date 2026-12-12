@@ -23,7 +23,12 @@ from pydantic import BaseModel, Field, field_validator
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR.parent / ".env")
-DATABASE_PATH = Path(os.getenv("LUNIK_AUTH_DB", str(BASE_DIR.parent / "data" / "auth.sqlite3")))
+DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR.parent / "data")))
+DATABASE_PATH = (
+    DATA_DIR / "auth.sqlite3"
+    if os.getenv("DATA_DIR")
+    else Path(os.getenv("LUNIK_AUTH_DB", str(DATA_DIR / "auth.sqlite3")))
+)
 SESSION_COOKIE = "lunik_session"
 SESSION_LIFETIME_SECONDS = 14 * 24 * 60 * 60
 PASSWORD_HASH_ROUNDS = 600_000
