@@ -1114,6 +1114,83 @@ def _get_user_schedule_tasks(user_id: int) -> list[ScheduleTask]:
     return [ScheduleTask.model_validate(task) for task in json.loads(row["tasks_json"])]
 
 
+def _get_user_recurring_events(user_id: int) -> list[RecurringEvent]:
+    with connect_db() as connection:
+        rows = connection.execute(
+            """
+            SELECT event_id AS id, title, category, weekdays_json, start_time AS start, end_time AS end
+            FROM recurring_events WHERE user_id = ? ORDER BY start_time, event_id
+            """,
+            (user_id,),
+        ).fetchall()
+    return [
+        RecurringEvent(
+            id=row["id"],
+            title=row["title"],
+            category=row["category"],
+            weekdays=json.loads(row["weekdays_json"]),
+            start=row["start"],
+            end=row["end"],
+        )
+        for row in rows
+    ]
+
+
+def _is_recurring_event_delete_request(message: str) -> bool:
+    text = message.casefold()
+    return bool(
+        re.search(r"\b(?:удал|убер|remove|delete)", text)
+        and re.search(
+            r"\b(?:событ|занят|школ|урок|трениров|встреч|сон|подъём|подъем|работ|путеш)",
+            text,
+        )
+    )
+
+
+def _matching_recurring_events(
+    message: str,
+    events: list[RecurringEvent],
+) -> list[RecurringEvent]:
+    text = message.casefold()
+    if re.search(r"\b(?:все|всё|all)\b", text) and re.search(
+        r"\b(?:событ|занят)",
+        text,
+    ):
+        if not re.search(r"\b(?:школ|урок|трениров|встреч|сон|подъём|подъем|работ|путеш)", text):
+            return events
+
+    matches = [
+        event
+        for event in events
+        if event.title.casefold() in text
+        or (
+            event.category == "school"
+            and re.search(r"\bшкол", text)
+        )
+        or (
+            event.category == "lesson"
+            and re.search(r"\bурок", text)
+        )
+        or (
+            event.category == "training"
+            and re.search(r"\bтрениров", text)
+        )
+        or (
+            event.category == "meeting"
+            and re.search(r"\bвстреч", text)
+        )
+        or (
+            event.category == "sleep"
+            and re.search(r"\bсон\b", text)
+        )
+        or (
+            event.category == "wake"
+            and re.search(r"\b(?:подъём|подъем)", text)
+        )
+    ]
+    return matches
+
+
 def _parse_duration_minutes(duration: str) -> int | None:
     text = duration.casefold()
     matches = re.findall(
@@ -1398,14 +1475,50 @@ def assistant_chat(
     user: Annotated[sqlite3.Row, Depends(current_user)],
 ) -> dict[str, object]:
     tasks = _get_user_schedule_tasks(user["id"])
+    events = _get_user_recurring_events(user["id"])
     user_timezone = ZoneInfo(request.context.settings.timezone)
     now = datetime.now(user_timezone)
     today = now.date()
     if request.messages[-1].role == "user" and _is_task_recommendation_request(request.messages[-1].content):
         return {"message": _recommend_task(tasks), "proposals": [], "model": "local"}
+    last_user_message = next(
+        (message.content for message in reversed(request.messages) if message.role == "user"),
+        "",
+    )
+    if _is_recurring_event_delete_request(last_user_message):
+        matching_events = _matching_recurring_events(last_user_message, events)
+        if not matching_events:
+            event_names = ", ".join(f"«{event.title}»" for event in events)
+            message = (
+                "Не нашёл подходящее постоянное событие. "
+                f"Доступные события: {event_names}." if event_names
+                else "Постоянных событий пока нет."
+            )
+            return {"message": message, "proposals": [], "model": "local"}
+        if len(matching_events) > 1 and not re.search(r"\b(?:все|всё|all)\b", last_user_message.casefold()):
+            names = ", ".join(f"«{event.title}»" for event in matching_events)
+            return {
+                "message": f"Нашёл несколько подходящих событий: {names}. Уточни, какое удалить.",
+                "proposals": [],
+                "model": "local",
+            }
+        proposals = [
+            {
+                "id": uuid.uuid4().hex,
+                "action": "delete_recurring_event",
+                "arguments": {"event_id": event.id},
+            }
+            for event in matching_events
+        ]
+        return {
+            "message": "Подготовил удаление постоянных событий. Проверь предложения и подтверди.",
+            "proposals": proposals,
+            "model": "local",
+        }
 
     context_data = request.context.model_dump(mode="json")
     context_data["tasks"] = [task.model_dump(mode="json") for task in tasks]
+    context_data["events"] = [event.model_dump(mode="json") for event in events]
     context = json.dumps(context_data, ensure_ascii=False)
     messages: list[dict[str, object]] = [
         {
@@ -1522,6 +1635,8 @@ def assistant_chat(
             }
         )
 
+    if proposals:
+        content = "Подготовил предложение. Проверь его и подтверди, если всё верно."
     if not isinstance(content, str) or not content.strip():
         content = "Подготовил предложение. Проверь его и подтверди, если всё верно." if proposals else ""
     if not content and not proposals:

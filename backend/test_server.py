@@ -175,6 +175,39 @@ class AssistantScheduleTests(unittest.TestCase):
         self.assertEqual(arguments["deadline_date"], "2026-11-28")
         self.assertEqual(arguments["start_time"], "20:00")
 
+    def test_assistant_deletes_matching_recurring_event_without_calling_model(self) -> None:
+        event = RecurringEvent(
+            id=7,
+            title="Школа",
+            category="school",
+            weekdays=["Пн", "Вт", "Ср", "Чт"],
+            start="08:00",
+            end="13:00",
+        )
+        with (
+            patch("server.ZoneInfo", return_value=timezone.utc),
+            patch("server._get_user_schedule_tasks", return_value=[]),
+            patch("server._get_user_recurring_events", return_value=[event]),
+            patch("server._gemini_chat_completion") as completion,
+        ):
+            result = assistant_chat(
+                make_request("Удали все занятия школа с расписания"),
+                {"id": 1},
+            )
+
+        self.assertEqual(
+            result["proposals"],
+            [
+                {
+                    "id": result["proposals"][0]["id"],
+                    "action": "delete_recurring_event",
+                    "arguments": {"event_id": 7},
+                }
+            ],
+        )
+        self.assertIn("удаление постоянных событий", result["message"])
+        completion.assert_not_called()
+
     def test_assistant_asks_to_move_task_when_time_is_occupied_by_task(self) -> None:
         existing_task = ScheduleTask(
             id=1,
