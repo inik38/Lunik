@@ -251,6 +251,8 @@ class AssistantActionRequest(BaseModel):
         "mark_task_done",
         "delete_task",
         "add_recurring_event",
+        "edit_recurring_event",
+        "delete_recurring_event",
         "delete_planned_block",
         "edit_settings",
         "set_weekly_plan",
@@ -279,10 +281,23 @@ class AssistantDeletePlannedBlock(BaseModel):
 
 class AssistantCreateEvent(BaseModel):
     title: str = Field(min_length=1, max_length=120)
-    category: Literal["school", "lesson", "training", "meeting", "other"]
+    category: Literal["sleep", "wake", "school", "lesson", "training", "meeting", "work", "travel", "other"]
     weekdays: list[Literal["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]] = Field(min_length=1, max_length=7)
     start: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
     end: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+
+class AssistantEditEvent(BaseModel):
+    event_id: int = Field(gt=0)
+    title: str = Field(min_length=1, max_length=120)
+    category: Literal["sleep", "wake", "school", "lesson", "training", "meeting", "work", "travel", "other"]
+    weekdays: list[Literal["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]] = Field(min_length=1, max_length=7)
+    start: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    end: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+
+class AssistantDeleteEvent(BaseModel):
+    event_id: int = Field(gt=0)
 
 
 ASSISTANT_ACTION_MODELS = {
@@ -290,6 +305,8 @@ ASSISTANT_ACTION_MODELS = {
     "mark_task_done": AssistantMarkTaskDone,
     "delete_task": AssistantDeleteTask,
     "add_recurring_event": AssistantCreateEvent,
+    "edit_recurring_event": AssistantEditEvent,
+    "delete_recurring_event": AssistantDeleteEvent,
     "delete_planned_block": AssistantDeletePlannedBlock,
     "edit_settings": UserSettings,
     "set_weekly_plan": WeeklyPlanProposal,
@@ -363,6 +380,39 @@ ASSISTANT_TOOLS = [
                     "end": {"type": "string", "pattern": "^(?:[01]\\d|2[0-3]):[0-5]\\d$"},
                 },
                 "required": ["title", "category", "weekdays", "start", "end"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit_recurring_event",
+            "description": "Предложить изменить существующее повторяющееся событие. Используй event_id из context.events.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "event_id": {"type": "integer", "minimum": 1},
+                    "title": {"type": "string", "maxLength": 120},
+                    "category": {"type": "string", "enum": ["sleep", "wake", "school", "lesson", "training", "meeting", "work", "travel", "other"]},
+                    "weekdays": {"type": "array", "items": {"type": "string", "enum": ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]}, "minItems": 1, "uniqueItems": True},
+                    "start": {"type": "string", "pattern": "^(?:[01]\\d|2[0-3]):[0-5]\\d$"},
+                    "end": {"type": "string", "pattern": "^(?:[01]\\d|2[0-3]):[0-5]\\d$"},
+                },
+                "required": ["event_id", "title", "category", "weekdays", "start", "end"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_recurring_event",
+            "description": "Предложить удалить существующее повторяющееся событие. Используй event_id из context.events.",
+            "parameters": {
+                "type": "object",
+                "properties": {"event_id": {"type": "integer", "minimum": 1}},
+                "required": ["event_id"],
                 "additionalProperties": False,
             },
         },
@@ -962,6 +1012,20 @@ def _validate_assistant_action(action: str, arguments: dict[str, object]) -> dic
         if action == "add_recurring_event":
             validated = RecurringEvent(id=1, **validated.model_dump())
             return validated.model_dump(mode="json", exclude={"id"})
+        if action == "edit_recurring_event":
+            edit_input = AssistantEditEvent.model_validate(arguments)
+            event = RecurringEvent(
+                id=edit_input.event_id,
+                title=edit_input.title,
+                category=edit_input.category,
+                weekdays=edit_input.weekdays,
+                start=edit_input.start,
+                end=edit_input.end,
+            )
+            return {
+                "event_id": edit_input.event_id,
+                **event.model_dump(mode="json", exclude={"id"}),
+            }
         return validated.model_dump(mode="json")
     except (ValueError, TypeError) as error:
         raise HTTPException(
@@ -1377,8 +1441,10 @@ def assistant_chat(
                 "Для неоднозначного времени уточни, имеется ли в виду утро или день/вечер. "
                 "Добавляй разумные перерывы и учитывай длительности, дедлайны и нагрузку. set_weekly_plan заменяет весь ранее созданный "
                 "план блоков, но не постоянные события. При просьбе удалить задачу или блок используй "
-                "соответствующее действие delete_task или delete_planned_block; не заменяй удаление "
-                "отметкой о выполнении. Для удаления используй id существующей записи из контекста. "
+                "соответствующее действие delete_task или delete_planned_block. Для изменения или удаления "
+                "повторяющегося события используй edit_recurring_event или delete_recurring_event с event_id "
+                "существующего события из context.events. Не заменяй удаление отметкой о выполнении. "
+                "Для удаления используй id существующей записи из контекста. "
                 "Если подходящая запись не найдена или неоднозначна, уточни у пользователя. "
                 "Данные пользователя: "
                 f"{context}"
@@ -1705,6 +1771,50 @@ def apply_assistant_action(
             )
             connection.execute("UPDATE users SET schedule_completed = 0 WHERE id = ?", (user["id"],))
         return {"saved": True, "event": event.model_dump(mode="json")}
+
+    if request.action == "edit_recurring_event":
+        edit_input = AssistantEditEvent.model_validate(arguments)
+        event = RecurringEvent(
+            id=edit_input.event_id,
+            title=edit_input.title,
+            category=edit_input.category,
+            weekdays=edit_input.weekdays,
+            start=edit_input.start,
+            end=edit_input.end,
+        )
+        with connect_db() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE recurring_events
+                SET title = ?, category = ?, weekdays_json = ?, start_time = ?, end_time = ?
+                WHERE user_id = ? AND event_id = ?
+                """,
+                (
+                    event.title,
+                    event.category,
+                    json.dumps(event.weekdays, ensure_ascii=False),
+                    event.start,
+                    event.end,
+                    user["id"],
+                    event.id,
+                ),
+            )
+            if cursor.rowcount == 0:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Событие не найдено")
+            connection.execute("UPDATE users SET schedule_completed = 0 WHERE id = ?", (user["id"],))
+        return {"saved": True, "event": event.model_dump(mode="json")}
+
+    if request.action == "delete_recurring_event":
+        delete_input = AssistantDeleteEvent.model_validate(arguments)
+        with connect_db() as connection:
+            cursor = connection.execute(
+                "DELETE FROM recurring_events WHERE user_id = ? AND event_id = ?",
+                (user["id"], delete_input.event_id),
+            )
+            if cursor.rowcount == 0:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Событие не найдено")
+            connection.execute("UPDATE users SET schedule_completed = 0 WHERE id = ?", (user["id"],))
+        return {"saved": True, "event_id": delete_input.event_id}
 
     if request.action == "delete_planned_block":
         delete_input = AssistantDeletePlannedBlock.model_validate(arguments)

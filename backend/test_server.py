@@ -414,6 +414,21 @@ class AssistantScheduleTests(unittest.TestCase):
         )
         self.assertEqual(validated_action["category"], "school")
 
+    def test_recurring_event_edit_and_delete_tools_require_existing_event_id(self) -> None:
+        edit_tool = next(
+            tool for tool in ASSISTANT_TOOLS
+            if tool["function"]["name"] == "edit_recurring_event"
+        )["function"]["parameters"]
+        delete_tool = next(
+            tool for tool in ASSISTANT_TOOLS
+            if tool["function"]["name"] == "delete_recurring_event"
+        )["function"]["parameters"]
+
+        self.assertIn("event_id", edit_tool["required"])
+        self.assertIn("event_id", delete_tool["required"])
+        self.assertEqual(edit_tool["properties"]["event_id"]["minimum"], 1)
+        self.assertEqual(delete_tool["properties"]["event_id"]["minimum"], 1)
+
 
 class AssistantScheduleMutationTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -585,6 +600,74 @@ class AssistantScheduleMutationTests(unittest.TestCase):
             ).fetchall()
         self.assertEqual(result, {"saved": True, "block_id": 1})
         self.assertEqual([row["block_id"] for row in remaining], [2])
+
+    def test_edit_recurring_event_updates_only_the_selected_event(self) -> None:
+        with database_connection() as connection:
+            connection.executemany(
+                """
+                INSERT INTO recurring_events (
+                    user_id, event_id, title, category, weekdays_json, start_time, end_time
+                ) VALUES (1, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (1, "Изменить", "meeting", json.dumps(["Пн"]), "10:00", "11:00"),
+                    (2, "Оставить", "meeting", json.dumps(["Вт"]), "12:00", "13:00"),
+                ],
+            )
+
+        result = apply_assistant_action(
+            AssistantActionRequest(
+                action="edit_recurring_event",
+                arguments={
+                    "event_id": 1,
+                    "title": "Новое название",
+                    "category": "training",
+                    "weekdays": ["Ср", "Чт"],
+                    "start": "14:00",
+                    "end": "15:30",
+                },
+            ),
+            {"id": 1},
+        )
+
+        with database_connection() as connection:
+            events = connection.execute(
+                """
+                SELECT event_id, title, category, weekdays_json, start_time, end_time
+                FROM recurring_events WHERE user_id = 1 ORDER BY event_id
+                """
+            ).fetchall()
+        self.assertEqual(result["event"]["id"], 1)
+        self.assertEqual(result["event"]["title"], "Новое название")
+        self.assertEqual(events[0]["category"], "training")
+        self.assertEqual(json.loads(events[0]["weekdays_json"]), ["Ср", "Чт"])
+        self.assertEqual(events[1]["title"], "Оставить")
+
+    def test_delete_recurring_event_removes_only_the_selected_event(self) -> None:
+        with database_connection() as connection:
+            connection.executemany(
+                """
+                INSERT INTO recurring_events (
+                    user_id, event_id, title, category, weekdays_json, start_time, end_time
+                ) VALUES (1, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (1, "Удалить", "meeting", json.dumps(["Пн"]), "10:00", "11:00"),
+                    (2, "Оставить", "meeting", json.dumps(["Вт"]), "12:00", "13:00"),
+                ],
+            )
+
+        result = apply_assistant_action(
+            AssistantActionRequest(action="delete_recurring_event", arguments={"event_id": 1}),
+            {"id": 1},
+        )
+
+        with database_connection() as connection:
+            remaining = connection.execute(
+                "SELECT event_id FROM recurring_events WHERE user_id = 1"
+            ).fetchall()
+        self.assertEqual(result, {"saved": True, "event_id": 1})
+        self.assertEqual([row["event_id"] for row in remaining], [2])
 
     def test_schedule_completion_persists_and_event_changes_reset_it(self) -> None:
         self.assertEqual(server.get_schedule_completion({"id": 1}), {"completed": False})

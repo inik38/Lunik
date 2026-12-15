@@ -233,7 +233,7 @@ const pageLabels = {
   settings: 'Настройки планирования',
 }
 
-const describeProposal = (proposal, tasks, plannedBlocks) => {
+const describeProposal = (proposal, tasks, plannedBlocks, events) => {
   const { action, arguments: args } = proposal
   if (action === 'add_task') {
     const deadline = args.deadline_date ? formatDateKey(args.deadline_date) : args.deadline
@@ -257,6 +257,15 @@ const describeProposal = (proposal, tasks, plannedBlocks) => {
   }
   if (action === 'add_recurring_event') {
     return `Добавить событие «${args.title}» (${args.weekdays.join(', ')}, ${args.start}–${args.end}).`
+  }
+  if (action === 'edit_recurring_event') {
+    const event = events.find((item) => item.id === args.event_id)
+    const current = event ? ` «${event.title}»` : ` #${args.event_id}`
+    return `Изменить событие${current} на «${args.title}» (${args.weekdays.join(', ')}, ${args.start}–${args.end}).`
+  }
+  if (action === 'delete_recurring_event') {
+    const event = events.find((item) => item.id === args.event_id)
+    return `Удалить повторяющееся событие «${event?.title ?? `#${args.event_id}`}».`
   }
   if (action === 'edit_settings') {
     return `Обновить настройки: часовой пояс ${args.timezone}, время занятий ${args.preferred_study_time}, гибкость ${args.schedule_flexibility}, нагрузка ${args.preferred_workload}${args.planning_notes ? `, пожелания: «${args.planning_notes}»` : ''}.`
@@ -765,6 +774,14 @@ function App() {
         setTasks((current) => current.filter((task) => task.id !== data.task_id))
       } else if (proposal.action === 'add_recurring_event') {
         setEvents((current) => [...current, data.event])
+        setScheduleCompleted(false)
+      } else if (proposal.action === 'edit_recurring_event') {
+        setEvents((current) => current.map((event) => (
+          event.id === data.event.id ? data.event : event
+        )))
+        setScheduleCompleted(false)
+      } else if (proposal.action === 'delete_recurring_event') {
+        setEvents((current) => current.filter((event) => event.id !== data.event_id))
         setScheduleCompleted(false)
       } else if (proposal.action === 'delete_planned_block') {
         setPlannedBlocks((current) => current.filter((block) => block.id !== data.block_id))
@@ -1488,7 +1505,7 @@ function App() {
                   </div>
                   {message.proposals?.map((proposal) => (
                     <div className="proposal-card" key={proposal.id}>
-                      <p>{describeProposal(proposal, tasks, plannedBlocks)}</p>
+                      <p>{describeProposal(proposal, tasks, plannedBlocks, events)}</p>
                       {proposal.status === 'pending' && (
                         <div className="proposal-actions">
                           <button className="primary-btn" type="button" onClick={() => handleConfirmProposal(proposal)}>Подтвердить</button>
