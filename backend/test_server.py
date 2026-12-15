@@ -37,12 +37,17 @@ def database_connection() -> Generator[sqlite3.Connection, None, None]:
         yield connection
 
 
-def make_request(message: str, tasks: list[ScheduleTask] | None = None) -> AssistantChatRequest:
+def make_request(
+    message: str,
+    tasks: list[ScheduleTask] | None = None,
+    events: list[RecurringEvent] | None = None,
+    planned_blocks: list[PlannedBlock] | None = None,
+) -> AssistantChatRequest:
     return AssistantChatRequest(
         messages=[AssistantChatMessage(role="user", content=message)],
         context=AssistantContext(
             tasks=tasks or [],
-            events=[],
+            events=events or [],
             settings=UserSettings(
                 timezone="UTC",
                 preferred_study_time="any",
@@ -50,7 +55,7 @@ def make_request(message: str, tasks: list[ScheduleTask] | None = None) -> Assis
                 preferred_workload="medium",
                 planning_notes="",
             ),
-            planned_blocks=[],
+            planned_blocks=planned_blocks or [],
         ),
     )
 
@@ -169,6 +174,91 @@ class AssistantScheduleTests(unittest.TestCase):
         arguments = result["proposals"][0]["arguments"]
         self.assertEqual(arguments["deadline_date"], "2026-11-28")
         self.assertEqual(arguments["start_time"], "20:00")
+
+    def test_assistant_asks_to_move_task_when_time_is_occupied_by_task(self) -> None:
+        existing_task = ScheduleTask(
+            id=1,
+            title="Старое событие",
+            duration="30 мин",
+            deadline="Вс",
+            deadline_date=date(2026, 11, 29),
+            start_time="14:00",
+            done=False,
+        )
+        completion_result = {
+            "content": "Предлагаю добавить задачу.",
+            "tool_calls": [
+                {
+                    "function": {
+                        "name": "add_task",
+                        "arguments": json.dumps(
+                            {
+                                "title": "Новая задача",
+                                "duration": "30 минут",
+                                "deadline_date": "2026-11-29",
+                                "start_time": "14:00",
+                            },
+                            ensure_ascii=False,
+                        ),
+                    }
+                }
+            ],
+        }
+        with (
+            patch("server.ZoneInfo", return_value=timezone.utc),
+            patch("server._get_user_schedule_tasks", return_value=[existing_task]),
+            patch("server._gemini_chat_completion", return_value=completion_result),
+        ):
+            result = assistant_chat(
+                make_request("Добавь задачу «Новая задача» на 14:00", [existing_task]),
+                {"id": 1},
+            )
+
+        self.assertEqual(result["proposals"], [])
+        self.assertIn("задача «Старое событие»", result["message"])
+        self.assertIn("Перенеси задачу", result["message"])
+
+    def test_assistant_asks_to_move_task_when_time_is_occupied_by_event(self) -> None:
+        event = RecurringEvent(
+            id=1,
+            title="Совещание",
+            category="meeting",
+            weekdays=["Вс"],
+            start="14:00",
+            end="15:00",
+        )
+        completion_result = {
+            "content": "Предлагаю добавить задачу.",
+            "tool_calls": [
+                {
+                    "function": {
+                        "name": "add_task",
+                        "arguments": json.dumps(
+                            {
+                                "title": "Новая задача",
+                                "duration": "30 минут",
+                                "deadline_date": "2026-11-29",
+                                "start_time": "14:30",
+                            },
+                            ensure_ascii=False,
+                        ),
+                    }
+                }
+            ],
+        }
+        with (
+            patch("server.ZoneInfo", return_value=timezone.utc),
+            patch("server._get_user_schedule_tasks", return_value=[]),
+            patch("server._gemini_chat_completion", return_value=completion_result),
+        ):
+            result = assistant_chat(
+                make_request("Добавь задачу «Новая задача» на 14:30", events=[event]),
+                {"id": 1},
+            )
+
+        self.assertEqual(result["proposals"], [])
+        self.assertIn("событие «Совещание»", result["message"])
+        self.assertIn("Перенеси задачу", result["message"])
 
     def test_assistant_asks_for_exact_date_for_near_future_range(self) -> None:
         completion_result = {
@@ -390,6 +480,41 @@ class AssistantScheduleMutationTests(unittest.TestCase):
         self.assertEqual(result["task"]["deadline_date"], "2026-11-29")
         self.assertEqual(result["task"]["start_time"], "14:00")
         self.assertEqual(tasks[0]["start_time"], "14:00")
+
+    def test_add_task_action_rejects_occupied_time(self) -> None:
+        tasks = [
+            {
+                "id": 1,
+                "title": "Старая задача",
+                "duration": "30 мин",
+                "deadline": "Вс",
+                "deadline_date": "2026-11-29",
+                "start_time": "14:00",
+                "done": False,
+            }
+        ]
+        with database_connection() as connection:
+            connection.execute(
+                "INSERT INTO user_schedule (user_id, tasks_json, updated_at) VALUES (?, ?, ?)",
+                (1, json.dumps(tasks, ensure_ascii=False), 0),
+            )
+
+        with self.assertRaises(server.HTTPException) as error:
+            apply_assistant_action(
+                AssistantActionRequest(
+                    action="add_task",
+                    arguments={
+                        "title": "Новая задача",
+                        "duration": "30 минут",
+                        "deadline_date": "2026-11-29",
+                        "start_time": "14:15",
+                    },
+                ),
+                {"id": 1},
+            )
+
+        self.assertEqual(error.exception.status_code, 409)
+        self.assertIn("задача «Старая задача»", error.exception.detail)
 
     def test_empty_weekly_plan_clears_all_planned_blocks(self) -> None:
         with database_connection() as connection:

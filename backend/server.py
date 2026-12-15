@@ -1050,6 +1050,90 @@ def _get_user_schedule_tasks(user_id: int) -> list[ScheduleTask]:
     return [ScheduleTask.model_validate(task) for task in json.loads(row["tasks_json"])]
 
 
+def _parse_duration_minutes(duration: str) -> int | None:
+    text = duration.casefold()
+    matches = re.findall(
+        r"(\d+(?:[.,]\d+)?)\s*(час(?:а|ов)?|ч|мин(?:ут(?:а|ы)?)?)\b",
+        text,
+    )
+    if matches:
+        total = 0.0
+        for amount, unit in matches:
+            value = float(amount.replace(",", "."))
+            total += value * 60 if unit.startswith(("час", "ч")) else value
+        return int(total) if total.is_integer() else None
+
+    bare_minutes = re.fullmatch(r"\s*(\d+)\s*", text)
+    return int(bare_minutes.group(1)) if bare_minutes else None
+
+
+def _time_to_minutes(value: str) -> int:
+    hours, minutes = (int(part) for part in value.split(":"))
+    return hours * 60 + minutes
+
+
+def _task_interval(task: ScheduleTask | AssistantAddTask) -> tuple[int, int] | None:
+    if task.start_time is None:
+        return None
+    duration = _parse_duration_minutes(task.duration)
+    if duration is None:
+        return None
+    start = _time_to_minutes(task.start_time)
+    return start, start + duration
+
+
+def _find_task_time_conflict(
+    task: AssistantAddTask,
+    tasks: list[ScheduleTask],
+    events: list[RecurringEvent],
+    planned_blocks: list[PlannedBlock],
+) -> tuple[str, str] | None:
+    task_interval = _task_interval(task)
+    if task_interval is None:
+        return None
+
+    for existing_task in tasks:
+        if (
+            existing_task.done
+            or existing_task.deadline_date != task.deadline_date
+            or existing_task.start_time is None
+        ):
+            continue
+        existing_interval = _task_interval(existing_task)
+        if (
+            existing_interval is not None
+            and task_interval[0] < existing_interval[1]
+            and existing_interval[0] < task_interval[1]
+        ):
+            return "задача", existing_task.title
+
+    weekday = WEEKDAYS[task.deadline_date.weekday()]
+    previous_weekday = WEEKDAYS[(task.deadline_date.weekday() - 1) % 7]
+    for event in events:
+        event_start = _time_to_minutes(event.start)
+        event_end = _time_to_minutes(event.end)
+        intervals: list[tuple[int, int]] = []
+        if weekday in event.weekdays:
+            intervals.append((event_start, event_end if event_end > event_start else 24 * 60))
+        if event_end < event_start and previous_weekday in event.weekdays:
+            intervals.append((0, event_end))
+        if any(
+            task_interval[0] < end and start < task_interval[1]
+            for start, end in intervals
+        ):
+            return "событие", event.title
+
+    for block in planned_blocks:
+        if block.date != task.deadline_date:
+            continue
+        block_start = _time_to_minutes(block.start)
+        block_end = _time_to_minutes(block.end)
+        if task_interval[0] < block_end and block_start < task_interval[1]:
+            return "плановый блок", block.title
+
+    return None
+
+
 def _is_task_recommendation_request(message: str) -> bool:
     patterns = (
         r"\bчто\s+(?:мне\s+)?(?:сейчас\s+)?делать(?:\s+дальше)?\b",
@@ -1344,11 +1428,31 @@ def assistant_chat(
             resolved_start_time = _resolve_task_start_time(request.messages, now)
             if resolved_start_time is not None and resolved_deadline == today:
                 arguments["start_time"] = resolved_start_time
+        validated_arguments = _validate_assistant_action(action, arguments)
+        if action == "add_task":
+            task_input = AssistantAddTask.model_validate(validated_arguments)
+            conflict = _find_task_time_conflict(
+                task_input,
+                tasks,
+                request.context.events,
+                request.context.planned_blocks,
+            )
+            if conflict is not None:
+                conflict_type, conflict_title = conflict
+                return {
+                    "message": (
+                        f"На {task_input.start_time} {task_input.deadline_date.strftime('%d.%m.%Y')} "
+                        f"уже стоит {conflict_type} «{conflict_title}». "
+                        "Перенеси задачу на другое время."
+                    ),
+                    "proposals": [],
+                    "model": "local",
+                }
         proposals.append(
             {
                 "id": uuid.uuid4().hex,
                 "action": action,
-                "arguments": _validate_assistant_action(action, arguments),
+                "arguments": validated_arguments,
             }
         )
 
@@ -1471,6 +1575,53 @@ def apply_assistant_action(
             tasks = json.loads(row["tasks_json"]) if row else []
             if len(tasks) >= 200:
                 raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Достигнут лимит в 200 задач")
+            schedule_tasks = [ScheduleTask.model_validate(item) for item in tasks]
+            event_rows = connection.execute(
+                """
+                SELECT event_id AS id, title, category, weekdays_json, start_time AS start, end_time AS end
+                FROM recurring_events WHERE user_id = ?
+                """,
+                (user["id"],),
+            ).fetchall()
+            events = [
+                RecurringEvent(
+                    id=row["id"],
+                    title=row["title"],
+                    category=row["category"],
+                    weekdays=json.loads(row["weekdays_json"]),
+                    start=row["start"],
+                    end=row["end"],
+                )
+                for row in event_rows
+            ]
+            block_rows = connection.execute(
+                """
+                SELECT block_id AS id, title, block_date AS date, start_time AS start, end_time AS end
+                FROM planned_blocks WHERE user_id = ?
+                """,
+                (user["id"],),
+            ).fetchall()
+            planned_blocks = [
+                PlannedBlock(
+                    id=row["id"],
+                    title=row["title"],
+                    date=date.fromisoformat(row["date"]),
+                    start=row["start"],
+                    end=row["end"],
+                )
+                for row in block_rows
+            ]
+            conflict = _find_task_time_conflict(task_input, schedule_tasks, events, planned_blocks)
+            if conflict is not None:
+                conflict_type, conflict_title = conflict
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"На {task_input.start_time} {task_input.deadline_date.strftime('%d.%m.%Y')} "
+                        f"уже стоит {conflict_type} «{conflict_title}». "
+                        "Перенеси задачу на другое время."
+                    ),
+                )
             task = ScheduleTask(
                 id=max((item["id"] for item in tasks), default=0) + 1,
                 title=task_input.title,
