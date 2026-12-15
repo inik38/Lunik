@@ -692,6 +692,35 @@ class AssistantScheduleMutationTests(unittest.TestCase):
         self.assertEqual(blocks[0]["date"], block_date.isoformat())
         self.assertNotIn("day", blocks[0])
 
+    def test_direct_weekly_plan_save_rejects_cross_midnight_event_conflict(self) -> None:
+        block_date = date.today() + timedelta(days=1)
+        with database_connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO recurring_events (
+                    user_id, event_id, title, category, weekdays_json, start_time, end_time
+                ) VALUES (1, 1, 'Сон', 'sleep', ?, '22:30', '07:00')
+                """,
+                (json.dumps([server.WEEKDAYS[block_date.weekday() - 1]]),),
+            )
+
+        with self.assertRaises(server.HTTPException) as error:
+            server.save_planned_blocks(
+                WeeklyPlanProposal(
+                    blocks=[
+                        PlannedBlock(
+                            title="Утренняя задача",
+                            date=block_date,
+                            start="00:30",
+                            end="01:30",
+                        )
+                    ]
+                ),
+                {"id": 1},
+            )
+
+        self.assertEqual(error.exception.status_code, 409)
+
     def test_delete_planned_block_removes_only_the_selected_block(self) -> None:
         with database_connection() as connection:
             connection.executemany(
@@ -719,12 +748,28 @@ class AssistantScheduleMutationTests(unittest.TestCase):
             connection.executemany(
                 """
                 INSERT INTO recurring_events (
-                    user_id, event_id, title, category, weekdays_json, start_time, end_time
-                ) VALUES (1, ?, ?, ?, ?, ?, ?)
+                    user_id, event_id, title, category, weekdays_json, start_time, end_time, end_date
+                ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
-                    (1, "Изменить", "meeting", json.dumps(["Пн"]), "10:00", "11:00"),
-                    (2, "Оставить", "meeting", json.dumps(["Вт"]), "12:00", "13:00"),
+                    (
+                        1,
+                        "Изменить",
+                        "meeting",
+                        json.dumps(["Пн"]),
+                        "10:00",
+                        "11:00",
+                        "2026-12-31",
+                    ),
+                    (
+                        2,
+                        "Оставить",
+                        "meeting",
+                        json.dumps(["Вт"]),
+                        "12:00",
+                        "13:00",
+                        None,
+                    ),
                 ],
             )
 
@@ -738,6 +783,7 @@ class AssistantScheduleMutationTests(unittest.TestCase):
                     "weekdays": ["Ср", "Чт"],
                     "start": "14:00",
                     "end": "15:30",
+                    "end_date": "2026-12-31",
                 },
             ),
             {"id": 1},
@@ -746,7 +792,7 @@ class AssistantScheduleMutationTests(unittest.TestCase):
         with database_connection() as connection:
             events = connection.execute(
                 """
-                SELECT event_id, title, category, weekdays_json, start_time, end_time
+                SELECT event_id, title, category, weekdays_json, start_time, end_time, end_date
                 FROM recurring_events WHERE user_id = 1 ORDER BY event_id
                 """
             ).fetchall()
@@ -754,6 +800,7 @@ class AssistantScheduleMutationTests(unittest.TestCase):
         self.assertEqual(result["event"]["title"], "Новое название")
         self.assertEqual(events[0]["category"], "training")
         self.assertEqual(json.loads(events[0]["weekdays_json"]), ["Ср", "Чт"])
+        self.assertEqual(events[0]["end_date"], "2026-12-31")
         self.assertEqual(events[1]["title"], "Оставить")
 
     def test_delete_recurring_event_removes_only_the_selected_event(self) -> None:

@@ -1689,9 +1689,11 @@ function App() {
                   value={eventDraft.category}
                   onChange={(event) => setEventDraft((current) => ({ ...current, category: event.target.value }))}
                 >
-                  {Object.entries(eventCategories).map(([category, label]) => (
+                  {Object.entries(eventCategories)
+                    .filter(([category]) => category !== 'task')
+                    .map(([category, label]) => (
                     <option key={category} value={category}>{label}</option>
-                  ))}
+                    ))}
                 </select>
               </label>
               <label>

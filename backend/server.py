@@ -1694,12 +1694,25 @@ def _check_planned_block_conflicts(
         block_date = block.date.isoformat()
         if block_date not in busy_by_date:
             weekday = WEEKDAYS[block.date.weekday()]
-            busy_by_date[block_date] = [
-                (event["start_time"], event["end_time"], event["title"])
-                for event in events
-                if weekday in json.loads(event["weekdays_json"])
-                and (event["end_date"] is None or block_date <= event["end_date"])
-            ]
+            previous_weekday = WEEKDAYS[(block.date.weekday() - 1) % 7]
+            intervals: list[tuple[str, str, str]] = []
+            for event in events:
+                if event["end_date"] is not None and block_date > event["end_date"]:
+                    continue
+                event_weekdays = json.loads(event["weekdays_json"])
+                event_start = event["start_time"]
+                event_end = event["end_time"]
+                if weekday in event_weekdays:
+                    intervals.append(
+                        (
+                            event_start,
+                            event_end if event_end > event_start else "24:00",
+                            event["title"],
+                        )
+                    )
+                if event_end < event_start and previous_weekday in event_weekdays:
+                    intervals.append(("00:00", event_end, event["title"]))
+            busy_by_date[block_date] = intervals
         intervals = busy_by_date[block_date]
         if any(block.start < end and start < block.end for start, end, _ in intervals):
             raise HTTPException(
@@ -1728,6 +1741,7 @@ def save_planned_blocks(
     user: Annotated[sqlite3.Row, Depends(current_user)],
 ) -> dict[str, object]:
     with connect_db() as connection:
+        _check_planned_block_conflicts(connection, user["id"], proposal.blocks)
         connection.execute("DELETE FROM planned_blocks WHERE user_id = ?", (user["id"],))
         connection.executemany(
             """
@@ -1929,6 +1943,7 @@ def apply_assistant_action(
             weekdays=edit_input.weekdays,
             start=edit_input.start,
             end=edit_input.end,
+            end_date=edit_input.end_date,
         )
         with connect_db() as connection:
             cursor = connection.execute(
@@ -2041,7 +2056,6 @@ def logout(
         token_hash = hashlib.sha256(session_token.encode("utf-8")).hexdigest()
         with connect_db() as connection:
             connection.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
-    response.delete_cookie(key=SESSION_COOKIE, path="/", httponly=True, secure=COOKIE_SECURE, samesite="lax")
     response.delete_cookie(key=SESSION_COOKIE, path="/", httponly=True, secure=COOKIE_SECURE, samesite="lax")
 
 
