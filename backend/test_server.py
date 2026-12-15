@@ -63,6 +63,17 @@ def make_request(
 
 
 class AssistantScheduleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_directory = tempfile.TemporaryDirectory()
+        self.database_path = Path(self.temp_directory.name) / "test.sqlite3"
+        self.database_patch = patch("server.DATABASE_PATH", self.database_path)
+        self.database_patch.start()
+        server.initialize_database()
+
+    def tearDown(self) -> None:
+        self.database_patch.stop()
+        self.temp_directory.cleanup()
+
     def test_empty_schedule_returns_grounded_recommendation_without_calling_model(self) -> None:
         with (
             patch("server._get_user_schedule_tasks", return_value=[]),
