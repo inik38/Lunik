@@ -166,7 +166,10 @@ const timeInMinutes = (time) => {
 }
 const getBlocksForDate = (date, events, plannedBlocks, tasks = []) => [
   ...events
-    .filter((event) => event.weekdays.includes(weekdayForDate(date)))
+    .filter((event) => (
+      event.weekdays.includes(weekdayForDate(date))
+      && (!event.end_date || dateKey(date) <= event.end_date)
+    ))
     .map((event) => ({ ...event, isPlanned: false })),
   ...plannedBlocks
     .filter((block) => block.date === dateKey(date))
@@ -256,12 +259,14 @@ const describeProposal = (proposal, tasks, plannedBlocks, events) => {
     return `Удалить блок расписания ${description}.`
   }
   if (action === 'add_recurring_event') {
-    return `Добавить событие «${args.title}» (${args.weekdays.join(', ')}, ${args.start}–${args.end}).`
+    const endDate = args.end_date ? ` до ${formatDateKey(args.end_date)}` : ''
+    return `Добавить событие «${args.title}» (${args.weekdays.join(', ')}, ${args.start}–${args.end}${endDate}).`
   }
   if (action === 'edit_recurring_event') {
     const event = events.find((item) => item.id === args.event_id)
     const current = event ? ` «${event.title}»` : ` #${args.event_id}`
-    return `Изменить событие${current} на «${args.title}» (${args.weekdays.join(', ')}, ${args.start}–${args.end}).`
+    const endDate = args.end_date ? ` до ${formatDateKey(args.end_date)}` : ''
+    return `Изменить событие${current} на «${args.title}» (${args.weekdays.join(', ')}, ${args.start}–${args.end}${endDate}).`
   }
   if (action === 'delete_recurring_event') {
     const event = events.find((item) => item.id === args.event_id)

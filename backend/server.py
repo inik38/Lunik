@@ -162,6 +162,7 @@ class RecurringEvent(BaseModel):
     weekdays: list[Literal["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]] = Field(min_length=1, max_length=7)
     start: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
     end: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    end_date: date | None = None
 
     @field_validator("title")
     @classmethod
@@ -285,6 +286,7 @@ class AssistantCreateEvent(BaseModel):
     weekdays: list[Literal["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]] = Field(min_length=1, max_length=7)
     start: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
     end: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    end_date: date | None = None
 
 
 class AssistantEditEvent(BaseModel):
@@ -294,6 +296,7 @@ class AssistantEditEvent(BaseModel):
     weekdays: list[Literal["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]] = Field(min_length=1, max_length=7)
     start: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
     end: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    end_date: date | None = None
 
 
 class AssistantDeleteEvent(BaseModel):
@@ -378,6 +381,11 @@ ASSISTANT_TOOLS = [
                     "weekdays": {"type": "array", "items": {"type": "string", "enum": ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]}, "minItems": 1, "uniqueItems": True},
                     "start": {"type": "string", "pattern": "^(?:[01]\\d|2[0-3]):[0-5]\\d$"},
                     "end": {"type": "string", "pattern": "^(?:[01]\\d|2[0-3]):[0-5]\\d$"},
+                    "end_date": {
+                        "type": "string",
+                        "format": "date",
+                        "description": "Необязательная дата окончания повторений включительно.",
+                    },
                 },
                 "required": ["title", "category", "weekdays", "start", "end"],
                 "additionalProperties": False,
@@ -398,6 +406,11 @@ ASSISTANT_TOOLS = [
                     "weekdays": {"type": "array", "items": {"type": "string", "enum": ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]}, "minItems": 1, "uniqueItems": True},
                     "start": {"type": "string", "pattern": "^(?:[01]\\d|2[0-3]):[0-5]\\d$"},
                     "end": {"type": "string", "pattern": "^(?:[01]\\d|2[0-3]):[0-5]\\d$"},
+                    "end_date": {
+                        "type": "string",
+                        "format": "date",
+                        "description": "Необязательная дата окончания повторений включительно.",
+                    },
                 },
                 "required": ["event_id", "title", "category", "weekdays", "start", "end"],
                 "additionalProperties": False,
@@ -535,6 +548,7 @@ def initialize_database() -> None:
                 weekdays_json TEXT NOT NULL,
                 start_time TEXT NOT NULL,
                 end_time TEXT NOT NULL,
+                end_date TEXT,
                 PRIMARY KEY (user_id, event_id)
             );
             CREATE TABLE IF NOT EXISTS planned_blocks (
@@ -600,6 +614,11 @@ def initialize_database() -> None:
         }
         if "block_date" not in planned_block_columns:
             connection.execute("ALTER TABLE planned_blocks ADD COLUMN block_date TEXT")
+        recurring_event_columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(recurring_events)").fetchall()
+        }
+        if "end_date" not in recurring_event_columns:
+            connection.execute("ALTER TABLE recurring_events ADD COLUMN end_date TEXT")
         today = date.today()
         legacy_blocks = connection.execute(
             "SELECT user_id, block_id, day FROM planned_blocks WHERE block_date IS NULL"
@@ -932,7 +951,7 @@ def get_recurring_events(user: Annotated[sqlite3.Row, Depends(current_user)]) ->
     with connect_db() as connection:
         rows = connection.execute(
             """
-            SELECT event_id AS id, title, category, weekdays_json, start_time, end_time
+            SELECT event_id AS id, title, category, weekdays_json, start_time, end_time, end_date
             FROM recurring_events WHERE user_id = ? ORDER BY start_time, event_id
             """,
             (user["id"],),
@@ -945,6 +964,7 @@ def get_recurring_events(user: Annotated[sqlite3.Row, Depends(current_user)]) ->
             "weekdays": json.loads(row["weekdays_json"]),
             "start": row["start_time"],
             "end": row["end_time"],
+            "end_date": row["end_date"],
         }
         for row in rows
     ]
@@ -986,8 +1006,8 @@ def save_recurring_events(
         connection.executemany(
             """
             INSERT INTO recurring_events (
-                user_id, event_id, title, category, weekdays_json, start_time, end_time
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                user_id, event_id, title, category, weekdays_json, start_time, end_time, end_date
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
@@ -998,6 +1018,7 @@ def save_recurring_events(
                     json.dumps(event.weekdays, ensure_ascii=False),
                     event.start,
                     event.end,
+                    event.end_date.isoformat() if event.end_date else None,
                 )
                 for event in update.events
             ],
@@ -1021,6 +1042,7 @@ def _validate_assistant_action(action: str, arguments: dict[str, object]) -> dic
                 weekdays=edit_input.weekdays,
                 start=edit_input.start,
                 end=edit_input.end,
+                end_date=edit_input.end_date,
             )
             return {
                 "event_id": edit_input.event_id,
@@ -1118,7 +1140,8 @@ def _get_user_recurring_events(user_id: int) -> list[RecurringEvent]:
     with connect_db() as connection:
         rows = connection.execute(
             """
-            SELECT event_id AS id, title, category, weekdays_json, start_time AS start, end_time AS end
+            SELECT event_id AS id, title, category, weekdays_json,
+                   start_time AS start, end_time AS end, end_date
             FROM recurring_events WHERE user_id = ? ORDER BY start_time, event_id
             """,
             (user_id,),
@@ -1131,6 +1154,7 @@ def _get_user_recurring_events(user_id: int) -> list[RecurringEvent]:
             weekdays=json.loads(row["weekdays_json"]),
             start=row["start"],
             end=row["end"],
+            end_date=date.fromisoformat(row["end_date"]) if row["end_date"] else None,
         )
         for row in rows
     ]
@@ -1251,6 +1275,8 @@ def _find_task_time_conflict(
     weekday = WEEKDAYS[task.deadline_date.weekday()]
     previous_weekday = WEEKDAYS[(task.deadline_date.weekday() - 1) % 7]
     for event in events:
+        if event.end_date is not None and task.deadline_date > event.end_date:
+            continue
         event_start = _time_to_minutes(event.start)
         event_end = _time_to_minutes(event.end)
         intervals: list[tuple[int, int]] = []
@@ -1543,6 +1569,9 @@ def assistant_chat(
                 "YYYY-MM-DD: вычисляй его из текущей даты для слов «сегодня», «завтра», «послезавтра», "
                 "даты с числом и месяца, а также короткого ответа на предыдущий вопрос о дате. Если дата "
                 "уже понятна, не переспрашивай день недели. Не выдумывай факты и временные интервалы. "
+                "Если пользователь просит повторяющееся событие «до нового года», передавай end_date "
+                "как 31 декабря текущего года включительно. Если указана другая дата окончания, вычисли "
+                "её в формате YYYY-MM-DD. Без указания срока end_date не передавай. "
                 "Фразу «в ближайший час» трактуй как текущий часовой интервал: задача начинается в HH:00 "
                 "текущего часа и относится к сегодняшней дате. Если пользователь говорит «в ближайшие дни» "
                 "или указывает другой диапазон без конкретного дня, уточни точную дату и не предлагай задачу. "
@@ -1654,7 +1683,7 @@ def _check_planned_block_conflicts(
 ) -> None:
     events = connection.execute(
         """
-        SELECT title, weekdays_json, start_time, end_time
+        SELECT title, weekdays_json, start_time, end_time, end_date
         FROM recurring_events WHERE user_id = ?
         """,
         (user_id,),
@@ -1669,6 +1698,7 @@ def _check_planned_block_conflicts(
                 (event["start_time"], event["end_time"], event["title"])
                 for event in events
                 if weekday in json.loads(event["weekdays_json"])
+                and (event["end_date"] is None or block_date <= event["end_date"])
             ]
         intervals = busy_by_date[block_date]
         if any(block.start < end and start < block.end for start, end, _ in intervals):
@@ -1759,7 +1789,8 @@ def apply_assistant_action(
             schedule_tasks = [ScheduleTask.model_validate(item) for item in tasks]
             event_rows = connection.execute(
                 """
-                SELECT event_id AS id, title, category, weekdays_json, start_time AS start, end_time AS end
+                SELECT event_id AS id, title, category, weekdays_json,
+                       start_time AS start, end_time AS end, end_date
                 FROM recurring_events WHERE user_id = ?
                 """,
                 (user["id"],),
@@ -1772,6 +1803,7 @@ def apply_assistant_action(
                     weekdays=json.loads(row["weekdays_json"]),
                     start=row["start"],
                     end=row["end"],
+                    end_date=date.fromisoformat(row["end_date"]) if row["end_date"] else None,
                 )
                 for row in event_rows
             ]
@@ -1871,8 +1903,8 @@ def apply_assistant_action(
             connection.execute(
                 """
                 INSERT INTO recurring_events (
-                    user_id, event_id, title, category, weekdays_json, start_time, end_time
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    user_id, event_id, title, category, weekdays_json, start_time, end_time, end_date
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     user["id"],
@@ -1882,6 +1914,7 @@ def apply_assistant_action(
                     json.dumps(event.weekdays, ensure_ascii=False),
                     event.start,
                     event.end,
+                    event.end_date.isoformat() if event.end_date else None,
                 ),
             )
             connection.execute("UPDATE users SET schedule_completed = 0 WHERE id = ?", (user["id"],))
@@ -1901,7 +1934,7 @@ def apply_assistant_action(
             cursor = connection.execute(
                 """
                 UPDATE recurring_events
-                SET title = ?, category = ?, weekdays_json = ?, start_time = ?, end_time = ?
+                SET title = ?, category = ?, weekdays_json = ?, start_time = ?, end_time = ?, end_date = ?
                 WHERE user_id = ? AND event_id = ?
                 """,
                 (
@@ -1910,6 +1943,7 @@ def apply_assistant_action(
                     json.dumps(event.weekdays, ensure_ascii=False),
                     event.start,
                     event.end,
+                    event.end_date.isoformat() if event.end_date else None,
                     user["id"],
                     event.id,
                 ),

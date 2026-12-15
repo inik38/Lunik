@@ -12,6 +12,7 @@ import server
 from server import (
     ASSISTANT_TOOLS,
     AssistantActionRequest,
+    AssistantAddTask,
     AssistantChatMessage,
     AssistantChatRequest,
     AssistantContext,
@@ -24,6 +25,7 @@ from server import (
     WeeklyPlanProposal,
     _is_task_recommendation_request,
     _is_vague_near_future_date,
+    _find_task_time_conflict,
     _resolve_task_deadline_date,
     _resolve_task_start_time,
     apply_assistant_action,
@@ -447,6 +449,45 @@ class AssistantScheduleTests(unittest.TestCase):
         )
         self.assertEqual(validated_action["category"], "school")
 
+    def test_recurring_event_tool_supports_an_optional_end_date(self) -> None:
+        event_tool = next(
+            tool for tool in ASSISTANT_TOOLS
+            if tool["function"]["name"] == "add_recurring_event"
+        )["function"]["parameters"]["properties"]
+
+        self.assertEqual(event_tool["end_date"]["format"], "date")
+        validated_action = server._validate_assistant_action(
+            "add_recurring_event",
+            {
+                "title": "Тренировка",
+                "category": "training",
+                "weekdays": ["Пн", "Ср", "Пт"],
+                "start": "18:00",
+                "end": "19:00",
+                "end_date": "2026-12-31",
+            },
+        )
+        self.assertEqual(validated_action["end_date"], "2026-12-31")
+
+    def test_expired_recurring_event_does_not_conflict_with_a_later_task(self) -> None:
+        event = RecurringEvent(
+            id=1,
+            title="Тренировка",
+            category="training",
+            weekdays=["Пт"],
+            start="18:00",
+            end="19:00",
+            end_date=date(2026, 12, 31),
+        )
+        task = AssistantAddTask(
+            title="Новая задача",
+            duration="30 минут",
+            deadline_date=date(2027, 1, 1),
+            start_time="18:30",
+        )
+
+        self.assertIsNone(_find_task_time_conflict(task, [], [event], []))
+
     def test_recurring_event_edit_and_delete_tools_require_existing_event_id(self) -> None:
         edit_tool = next(
             tool for tool in ASSISTANT_TOOLS
@@ -504,6 +545,34 @@ class AssistantScheduleMutationTests(unittest.TestCase):
             )
         self.assertEqual(result, {"saved": True, "task_id": 1})
         self.assertEqual([task["id"] for task in remaining], [2])
+
+    def test_add_recurring_event_persists_an_end_date(self) -> None:
+        result = apply_assistant_action(
+            AssistantActionRequest(
+                action="add_recurring_event",
+                arguments={
+                    "title": "Тренировка",
+                    "category": "training",
+                    "weekdays": ["Пн", "Ср", "Пт"],
+                    "start": "18:00",
+                    "end": "19:00",
+                    "end_date": "2026-12-31",
+                },
+            ),
+            {"id": 1},
+        )
+
+        with database_connection() as connection:
+            event = connection.execute(
+                """
+                SELECT title, category, weekdays_json, start_time, end_time, end_date
+                FROM recurring_events WHERE user_id = 1
+                """
+            ).fetchone()
+
+        self.assertEqual(result["event"]["end_date"], "2026-12-31")
+        self.assertEqual(event["title"], "Тренировка")
+        self.assertEqual(event["end_date"], "2026-12-31")
 
     def test_add_task_action_saves_exact_date_and_start_time(self) -> None:
         result = apply_assistant_action(
@@ -717,6 +786,35 @@ class AssistantScheduleMutationTests(unittest.TestCase):
 
 
 class PlannedBlockMigrationTests(unittest.TestCase):
+    def test_recurring_event_end_date_column_is_migrated(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database_path = Path(temporary_directory) / "legacy.sqlite3"
+            with closing(sqlite3.connect(database_path)) as connection, connection:
+                connection.execute(
+                    """
+                    CREATE TABLE recurring_events (
+                        user_id INTEGER NOT NULL,
+                        event_id INTEGER NOT NULL,
+                        title TEXT NOT NULL,
+                        category TEXT NOT NULL,
+                        weekdays_json TEXT NOT NULL,
+                        start_time TEXT NOT NULL,
+                        end_time TEXT NOT NULL,
+                        PRIMARY KEY (user_id, event_id)
+                    )
+                    """
+                )
+
+            with patch("server.DATABASE_PATH", database_path):
+                server.initialize_database()
+                with database_connection() as connection:
+                    columns = {
+                        row["name"]
+                        for row in connection.execute("PRAGMA table_info(recurring_events)").fetchall()
+                    }
+
+            self.assertIn("end_date", columns)
+
     def test_legacy_weekday_plan_is_migrated_to_one_upcoming_date(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             database_path = Path(temporary_directory) / "legacy.sqlite3"
