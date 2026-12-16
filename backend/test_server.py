@@ -8,7 +8,6 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from fastapi import HTTPException
 import server
 from server import (
     ASSISTANT_TOOLS,
@@ -50,7 +49,6 @@ def make_request(
 ) -> AssistantChatRequest:
     return AssistantChatRequest(
         messages=[AssistantChatMessage(role="user", content=message)],
-        external_sharing_consent=True,
         context=AssistantContext(
             tasks=tasks or [],
             events=events or [],
@@ -77,17 +75,6 @@ class AssistantScheduleTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.database_patch.stop()
         self.temp_directory.cleanup()
-
-    def test_external_ai_request_requires_explicit_consent(self) -> None:
-        request = make_request("Расскажи о моих настройках.")
-        request.external_sharing_consent = False
-
-        with patch("server._gemini_chat_completion") as completion:
-            with self.assertRaises(HTTPException) as caught:
-                assistant_chat(request, {"id": 1})
-
-        self.assertEqual(caught.exception.status_code, 403)
-        completion.assert_not_called()
 
     def test_empty_schedule_returns_grounded_recommendation_without_calling_model(self) -> None:
         with (

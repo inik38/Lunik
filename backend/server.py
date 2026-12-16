@@ -246,7 +246,6 @@ class AssistantContext(BaseModel):
 class AssistantChatRequest(BaseModel):
     messages: list[AssistantChatMessage] = Field(min_length=1, max_length=20)
     context: AssistantContext
-    external_sharing_consent: bool = False
 
 
 class AssistantActionRequest(BaseModel):
@@ -1557,15 +1556,6 @@ def assistant_chat(
             "proposals": proposals,
             "model": "local",
         }
-
-    if not request.external_sharing_consent:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=(
-                "Перед отправкой в внешний AI-сервис требуется согласие "
-                "на передачу данных расписания."
-            ),
-        )
 
     context_data = request.context.model_dump(mode="json")
     context_data["tasks"] = [task.model_dump(mode="json") for task in tasks]

@@ -1380,20 +1380,6 @@
   font-size: 0.78rem;
 }
 
-.assistant-sharing-consent {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  color: #aab9c8;
-  font-size: 0.78rem;
-  line-height: 1.35;
-}
-
-.assistant-sharing-consent input {
-  margin-top: 2px;
-  accent-color: #74b9ff;
-}
-
 .quick-actions {
   display: flex;
   flex-wrap: wrap;

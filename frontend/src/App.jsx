@@ -340,7 +340,6 @@ function App() {
   const [assistantInput, setAssistantInput] = useState('')
   const [assistantLoading, setAssistantLoading] = useState(false)
   const [assistantError, setAssistantError] = useState('')
-  const [externalSharingConsent, setExternalSharingConsent] = useState(false)
   const [onboardingOpen, setOnboardingOpen] = useState(false)
   const [eventDraft, setEventDraft] = useState(createEventDraft)
   const [scheduleEditorOpen, setScheduleEditorOpen] = useState(false)
@@ -747,7 +746,6 @@ function App() {
         body: JSON.stringify({
           messages: conversation.slice(-16).map(({ role, content }) => ({ role, content })),
           context: { tasks, events, settings, planned_blocks: plannedBlocks },
-          external_sharing_consent: externalSharingConsent,
         }),
       })
       const data = await response.json()
@@ -779,7 +777,6 @@ function App() {
     setAssistantMessages(createInitialAssistantMessages())
     setAssistantInput('')
     setAssistantError('')
-    setExternalSharingConsent(false)
   }
 
   const updateProposalStatus = (proposalId, status, error = '') => {
@@ -1110,7 +1107,6 @@ function App() {
       setAnalyticsError('')
       setAssistantMessages([])
       setAssistantError('')
-      setExternalSharingConsent(false)
       setOnboardingOpen(false)
       setPage('home')
     } catch {
@@ -1599,15 +1595,6 @@ function App() {
             </div>
 
             {assistantError && <p className="schedule-error assistant-error" role="alert">{assistantError}</p>}
-            <label className="assistant-sharing-consent">
-              <input
-                type="checkbox"
-                checked={externalSharingConsent}
-                disabled={assistantLoading}
-                onChange={(event) => setExternalSharingConsent(event.target.checked)}
-              />
-              Разрешить передать расписание и настройки внешнему AI-сервису Google Gemini
-            </label>
             <form className="input-row" onSubmit={(event) => {
               event.preventDefault()
               void handleSendAssistantMessage()
