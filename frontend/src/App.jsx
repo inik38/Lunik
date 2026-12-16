@@ -164,6 +164,19 @@ const timeInMinutes = (time) => {
   const [hours, minutes] = time.split(':').map(Number)
   return hours * 60 + minutes
 }
+const durationInMinutes = (duration) => {
+  const matches = [...duration.toLocaleLowerCase().matchAll(
+    /(\d+(?:[.,]\d+)?)\s*(час(?:а|ов)?|ч|мин(?:ут(?:а|ы)?)?)(?=\s|$)/gu
+  )]
+  if (matches.length) {
+    const total = matches.reduce((minutes, [, amount, unit]) => (
+      minutes + Number(amount.replace(',', '.')) * (unit.startsWith('ч') ? 60 : 1)
+    ), 0)
+    return Number.isInteger(total) ? total : null
+  }
+  const bareMinutes = duration.match(/^\s*(\d+)\s*$/)
+  return bareMinutes ? Number(bareMinutes[1]) : null
+}
 const getBlocksForDate = (date, events, plannedBlocks, tasks = []) => [
   ...events
     .filter((event) => (
@@ -319,8 +332,10 @@ function App() {
   const [sleepLogsStatus, setSleepLogsStatus] = useState('loading')
   const [sleepLogsError, setSleepLogsError] = useState('')
   const [sleepLogDraft, setSleepLogDraft] = useState(() => ({ date: dateKey(new Date()), hours: '' }))
+  const [analyticsError, setAnalyticsError] = useState('')
   const [assistantMessages, setAssistantMessages] = useState(createInitialAssistantMessages)
   const chatBoxRef = useRef(null)
+  const scheduleSaveQueueRef = useRef(Promise.resolve())
   const [assistantInput, setAssistantInput] = useState('')
   const [assistantLoading, setAssistantLoading] = useState(false)
   const [assistantError, setAssistantError] = useState('')
@@ -344,37 +359,49 @@ function App() {
     return Array.from({ length: cellCount }, (_, index) => moveDate(start, index))
   }, [calendarMonth])
   const todayKey = dateKey(todayDate)
-  const weeklyCommitmentMinutes = useMemo(
-    () => weekDates.reduce((total, date) => {
+  const weeklyCommitment = useMemo(
+    () => weekDates.reduce((totals, date) => {
       const intervals = getBlocksForDate(date, events, plannedBlocks, tasks)
-        .filter((block) => block.start && block.end)
+        .filter((block) => block.start && (block.end || block.isTask))
         .map((block) => {
           const start = timeInMinutes(block.start)
-          let end = timeInMinutes(block.end)
+          const duration = block.isTask ? durationInMinutes(block.duration) : null
+          if (block.isTask && duration === null) return null
+          let end = block.isTask ? start + duration : timeInMinutes(block.end)
           if (block.category === 'sleep' && end < start) end += 24 * 60
-          return [start, end]
+          return { start, end, isSleep: block.category === 'sleep' }
         })
-        .sort((left, right) => left[0] - right[0])
-      let dayTotal = 0
-      let intervalStart = null
-      let intervalEnd = null
-      intervals.forEach(([start, end]) => {
-        if (intervalStart === null) {
-          intervalStart = start
-          intervalEnd = end
-        } else if (start <= intervalEnd) {
-          intervalEnd = Math.max(intervalEnd, end)
-        } else {
-          dayTotal += intervalEnd - intervalStart
-          intervalStart = start
-          intervalEnd = end
-        }
-      })
-      if (intervalStart !== null) dayTotal += intervalEnd - intervalStart
-      return total + dayTotal
-    }, 0),
+        .filter(Boolean)
+        .sort((left, right) => left.start - right.start)
+      const sumIntervals = (selectedIntervals) => {
+        let total = 0
+        let intervalStart = null
+        let intervalEnd = null
+        selectedIntervals.forEach(({ start, end }) => {
+          if (intervalStart === null) {
+            intervalStart = start
+            intervalEnd = end
+          } else if (start <= intervalEnd) {
+            intervalEnd = Math.max(intervalEnd, end)
+          } else {
+            total += intervalEnd - intervalStart
+            intervalStart = start
+            intervalEnd = end
+          }
+        })
+        if (intervalStart !== null) total += intervalEnd - intervalStart
+        return total
+      }
+      return {
+        total: totals.total + sumIntervals(intervals),
+        withoutSleep: totals.withoutSleep + sumIntervals(
+          intervals.filter((interval) => !interval.isSleep)
+        ),
+      }
+    }, { total: 0, withoutSleep: 0 }),
     [weekDates, events, plannedBlocks, tasks]
   )
+  const weeklyCommitmentMinutes = weeklyCommitment.total
   const taskStats = useMemo(() => ({
     total: tasks.length,
     completed: tasks.filter((task) => task.done).length,
@@ -388,7 +415,10 @@ function App() {
     ? recentSleepLogs.reduce((total, log) => total + log.hours, 0) / recentSleepLogs.length
     : null
   const sleepGoalHours = averageSleepHours ?? 8
-  const weeklyFreeHours = Math.max(0, 168 - sleepGoalHours * 7 - weeklyCommitmentMinutes / 60)
+  const weeklyFreeHours = Math.max(
+    0,
+    168 - sleepGoalHours * 7 - weeklyCommitment.withoutSleep / 60
+  )
   const monthLabel = calendarMonth.toLocaleDateString('ru-RU', { month: 'long', year: 'numeric' })
   const activeTaskDraft = scheduleDraft
   const setActiveTaskDraft = setScheduleDraft
@@ -506,7 +536,6 @@ function App() {
       .catch((error) => {
         if (!active) return
         setSettingsError(error.message || 'Не удалось загрузить настройки')
-        setSettingsOwner(user.username)
         setSettingsStatus('error')
       })
 
@@ -526,7 +555,6 @@ function App() {
       .catch((error) => {
         if (!active) return
         setEventsError(error.message || 'Не удалось загрузить события')
-        setEventsOwner(user.username)
         setEventsStatus('error')
       })
 
@@ -544,7 +572,6 @@ function App() {
       })
       .catch((error) => {
         if (!active) return
-        setScheduleCompletionOwner(user.username)
         setScheduleCompletionError(error.message || 'Не удалось загрузить статус расписания')
       })
 
@@ -591,7 +618,6 @@ function App() {
       .catch((error) => {
         if (!active) return
         setSleepLogsError(error.message || 'Не удалось загрузить записи сна')
-        setSleepLogsOwner(user.username)
         setSleepLogsStatus('error')
       })
 
@@ -601,45 +627,35 @@ function App() {
   }, [user])
 
   useEffect(() => {
-    if (!user) return
-
-    fetch('/api/analytics', { credentials: 'include' })
-      .then(async (response) => {
-        const data = await response.json()
-        if (!response.ok) throw new Error(data.detail || 'Не удалось загрузить аналитику')
-        return data
-      })
-      .then(() => {})
-      .catch(() => {})
-  }, [user])
-
-  useEffect(() => {
     if (!user || scheduleOwner !== user.username) return
 
     let active = true
-    const timer = window.setTimeout(async () => {
-      setScheduleStatus('saving')
-      setScheduleError('')
-      try {
-        const response = await fetch('/api/schedule', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
-          body: JSON.stringify({ tasks }),
-        })
-        const data = await response.json()
-        if (!response.ok) throw new Error(data.detail || 'Не удалось сохранить расписание')
-        if (active) {
-          setScheduleError('')
-          setScheduleErrorOwner(null)
-          setScheduleStatus('saved')
-        }
-      } catch (error) {
+    const timer = window.setTimeout(() => {
+      scheduleSaveQueueRef.current = scheduleSaveQueueRef.current.then(async () => {
         if (!active) return
-        setScheduleError(error.message || 'Не удалось сохранить расписание')
-        setScheduleErrorOwner(user.username)
-        setScheduleStatus('error')
-      }
+        setScheduleStatus('saving')
+        setScheduleError('')
+        try {
+          const response = await fetch('/api/schedule', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',
+            body: JSON.stringify({ tasks }),
+          })
+          const data = await response.json()
+          if (!response.ok) throw new Error(data.detail || 'Не удалось сохранить расписание')
+          if (active) {
+            setScheduleError('')
+            setScheduleErrorOwner(null)
+            setScheduleStatus('saved')
+          }
+        } catch (error) {
+          if (!active) return
+          setScheduleError(error.message || 'Не удалось сохранить расписание')
+          setScheduleErrorOwner(user.username)
+          setScheduleStatus('error')
+        }
+      })
     }, 400)
 
     return () => {
@@ -668,24 +684,38 @@ function App() {
   useEffect(() => {
     if (!scheduleDataReady) return
 
+    let active = true
     const timer = window.setTimeout(() => {
-      void fetch('/api/analytics', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({
-          date: todayKey,
-          total_tasks: taskStats.total,
-          completed_tasks: taskStats.completed,
-          remaining_tasks: taskStats.remaining,
-          occupied_minutes: weeklyCommitmentMinutes,
-          free_hours: weeklyFreeHours,
-          average_sleep_hours: averageSleepHours,
-        }),
-      }).catch(() => {})
+      const saveAnalytics = async () => {
+        try {
+          const response = await fetch('/api/analytics', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',
+            body: JSON.stringify({
+              date: todayKey,
+              total_tasks: taskStats.total,
+              completed_tasks: taskStats.completed,
+              remaining_tasks: taskStats.remaining,
+              occupied_minutes: weeklyCommitmentMinutes,
+              free_hours: weeklyFreeHours,
+              average_sleep_hours: averageSleepHours,
+            }),
+          })
+          const data = await response.json()
+          if (!response.ok) throw new Error(data.detail || 'Не удалось сохранить аналитику')
+          if (active) setAnalyticsError('')
+        } catch (error) {
+          if (active) setAnalyticsError(error.message || 'Не удалось сохранить аналитику')
+        }
+      }
+      void saveAnalytics()
     }, 400)
 
-    return () => window.clearTimeout(timer)
+    return () => {
+      active = false
+      window.clearTimeout(timer)
+    }
   }, [
     averageSleepHours,
     scheduleDataReady,
@@ -815,7 +845,7 @@ function App() {
   const handleDismissProposal = (proposalId) => updateProposalStatus(proposalId, 'dismissed')
 
   const handleAddTask = (draft, setDraft) => {
-    if (!draft.title.trim()) return
+    if (scheduleOwner !== user.username || scheduleStatus === 'loading' || !draft.title.trim()) return
     const durationMinutes = Number(draft.duration)
     const deadlineDate = dateFromKey(draft.deadline_date)
     const startTime = draft.start_time || null
@@ -829,17 +859,15 @@ function App() {
       || (startTime !== null && !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(startTime))
     ) return
 
-    const newTask = {
-      id: Math.max(0, ...tasks.map((task) => task.id)) + 1,
+    setTasks((current) => [{
+      id: Math.max(0, ...current.map((task) => task.id)) + 1,
       title: draft.title.trim(),
       duration: `${durationMinutes} мин`,
       deadline: weekdayForDate(deadlineDate),
       deadline_date: draft.deadline_date,
       start_time: startTime,
       done: false,
-    }
-
-    setTasks((current) => [newTask, ...current])
+    }, ...current])
     setDraft(createTaskDraft())
   }
 
@@ -866,7 +894,7 @@ function App() {
 
   const handleSaveSettings = async (event) => {
     event.preventDefault()
-    if (settingsOwner !== user.username || settingsStatus !== 'saved') return
+    if (settingsOwner !== user.username || settingsStatus === 'loading' || settingsStatus === 'saving') return
     setSettingsStatus('saving')
     setSettingsError('')
     try {
@@ -887,7 +915,11 @@ function App() {
 
   const handleSaveSleepLog = async (event) => {
     event.preventDefault()
-    if (sleepLogsOwner !== user.username || sleepLogsStatus !== 'saved') return
+    if (
+      sleepLogsOwner !== user.username
+      || sleepLogsStatus === 'loading'
+      || sleepLogsStatus === 'saving'
+    ) return
 
     setSleepLogsStatus('saving')
     setSleepLogsError('')
@@ -912,7 +944,11 @@ function App() {
   }
 
   const persistEvents = async (nextEvents) => {
-    if (eventsOwner !== user.username || eventsStatus !== 'saved') return
+    if (
+      eventsOwner !== user.username
+      || eventsStatus === 'loading'
+      || eventsStatus === 'saving'
+    ) return
     setEventsStatus('saving')
     setEventsError('')
     try {
@@ -1030,6 +1066,7 @@ function App() {
     setSleepLogsOwner(null)
     setSleepLogsStatus('loading')
     setSleepLogsError('')
+    setAnalyticsError('')
     setAssistantMessages(createInitialAssistantMessages())
     setUser(authenticatedUser)
     setOnboardingOpen(authenticatedUser.onboarding_completed === false)
@@ -1066,6 +1103,7 @@ function App() {
       setSleepLogsOwner(null)
       setSleepLogsStatus('loading')
       setSleepLogsError('')
+      setAnalyticsError('')
       setAssistantMessages([])
       setAssistantError('')
       setOnboardingOpen(false)
@@ -1313,7 +1351,15 @@ function App() {
                 />
               </label>
 
-              <button className="primary-btn" type="submit" disabled={settingsOwner !== user.username || settingsStatus !== 'saved'}>
+              <button
+                className="primary-btn"
+                type="submit"
+                disabled={
+                  settingsOwner !== user.username
+                  || settingsStatus === 'loading'
+                  || settingsStatus === 'saving'
+                }
+              >
                 Сохранить настройки
               </button>
             </form>
@@ -1349,7 +1395,7 @@ function App() {
                             ? scheduleOwner !== user.username || scheduleStatus !== 'saved'
                             : block.isPlanned
                               ? plannedBlocksOwner !== user.username
-                              : eventsOwner !== user.username || eventsStatus !== 'saved'}
+                              : eventsOwner !== user.username || eventsStatus === 'loading' || eventsStatus === 'saving'}
                           onClick={() => {
                             if (block.isTask) handleDeleteTask(block.id)
                             else if (block.isPlanned) void handleDeletePlannedBlock(block.id)
@@ -1462,7 +1508,7 @@ function App() {
                                 ? scheduleOwner !== user.username || scheduleStatus !== 'saved'
                                 : block.isPlanned
                                   ? plannedBlocksOwner !== user.username
-                                  : eventsOwner !== user.username || eventsStatus !== 'saved'}
+                                  : eventsOwner !== user.username || eventsStatus === 'loading' || eventsStatus === 'saving'}
                               onClick={() => {
                                 if (block.isTask) handleDeleteTask(block.id)
                                 else if (block.isPlanned) void handleDeletePlannedBlock(block.id)
@@ -1592,6 +1638,7 @@ function App() {
             </div>
 
             {scheduleDataError && <p className="schedule-error" role="alert">{scheduleDataError}</p>}
+            {analyticsError && <p className="schedule-error" role="alert">{analyticsError}</p>}
             <p className="analytics-note">
               Свободное время рассчитано по режиму сна, постоянным событиям и плану недели; дорога и незапланированные дела не учитываются.
             </p>
@@ -1737,7 +1784,15 @@ function App() {
               </div>
             </fieldset>
             <div className="event-form-actions">
-              <button className="primary-btn" type="submit" disabled={eventsOwner !== user.username || eventsStatus !== 'saved'}>
+              <button
+                className="primary-btn"
+                type="submit"
+                disabled={
+                  eventsOwner !== user.username
+                  || eventsStatus === 'loading'
+                  || eventsStatus === 'saving'
+                }
+              >
                 Добавить событие
               </button>
             </div>
@@ -1782,6 +1837,7 @@ function App() {
               type="text"
               value={activeTaskDraft.title}
               maxLength={200}
+              required
               placeholder="Название задачи"
               onChange={(event) => setActiveTaskDraft((current) => ({ ...current, title: event.target.value }))}
             />
@@ -1817,7 +1873,13 @@ function App() {
             </label>
 
             <div className="task-actions">
-              <button className="primary-btn" type="submit">Добавить</button>
+              <button
+                className="primary-btn"
+                type="submit"
+                disabled={scheduleOwner !== user.username || scheduleStatus === 'loading'}
+              >
+                Добавить
+              </button>
             </div>
           </form>
 

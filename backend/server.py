@@ -1258,44 +1258,43 @@ def _find_task_time_conflict(
         return None
 
     for existing_task in tasks:
-        if (
-            existing_task.done
-            or existing_task.deadline_date != task.deadline_date
-            or existing_task.start_time is None
-        ):
+        if existing_task.done or existing_task.deadline_date is None or existing_task.start_time is None:
             continue
         existing_interval = _task_interval(existing_task)
-        if (
-            existing_interval is not None
-            and task_interval[0] < existing_interval[1]
-            and existing_interval[0] < task_interval[1]
-        ):
+        if existing_interval is None:
+            continue
+        day_offset = (existing_task.deadline_date - task.deadline_date).days * 24 * 60
+        existing_start = day_offset + existing_interval[0]
+        existing_end = day_offset + existing_interval[1]
+        if task_interval[0] < existing_end and existing_start < task_interval[1]:
             return "задача", existing_task.title
 
-    weekday = WEEKDAYS[task.deadline_date.weekday()]
-    previous_weekday = WEEKDAYS[(task.deadline_date.weekday() - 1) % 7]
     for event in events:
-        if event.end_date is not None and task.deadline_date > event.end_date:
-            continue
         event_start = _time_to_minutes(event.start)
         event_end = _time_to_minutes(event.end)
-        intervals: list[tuple[int, int]] = []
-        if weekday in event.weekdays:
-            intervals.append((event_start, event_end if event_end > event_start else 24 * 60))
-        if event_end < event_start and previous_weekday in event.weekdays:
-            intervals.append((0, event_end))
-        if any(
-            task_interval[0] < end and start < task_interval[1]
-            for start, end in intervals
-        ):
-            return "событие", event.title
+        for day_offset in (-1, 0, 1):
+            event_date = task.deadline_date + timedelta(days=day_offset)
+            event_weekday = WEEKDAYS[event_date.weekday()]
+            if (
+                event_weekday not in event.weekdays
+                or (event.end_date is not None and event_date > event.end_date)
+            ):
+                continue
+            start = day_offset * 24 * 60 + event_start
+            end = day_offset * 24 * 60 + (
+                event_end if event_end > event_start else 24 * 60 + event_end
+            )
+            if task_interval[0] < end and start < task_interval[1]:
+                return "событие", event.title
 
     for block in planned_blocks:
-        if block.date != task.deadline_date:
-            continue
+        day_offset = (block.date - task.deadline_date).days * 24 * 60
         block_start = _time_to_minutes(block.start)
         block_end = _time_to_minutes(block.end)
-        if task_interval[0] < block_end and block_start < task_interval[1]:
+        if (
+            task_interval[0] < day_offset + block_end
+            and day_offset + block_start < task_interval[1]
+        ):
             return "плановый блок", block.title
 
     return None
@@ -1695,14 +1694,15 @@ def _check_planned_block_conflicts(
         if block_date not in busy_by_date:
             weekday = WEEKDAYS[block.date.weekday()]
             previous_weekday = WEEKDAYS[(block.date.weekday() - 1) % 7]
+            previous_date = block.date - timedelta(days=1)
             intervals: list[tuple[str, str, str]] = []
             for event in events:
-                if event["end_date"] is not None and block_date > event["end_date"]:
-                    continue
                 event_weekdays = json.loads(event["weekdays_json"])
                 event_start = event["start_time"]
                 event_end = event["end_time"]
-                if weekday in event_weekdays:
+                if weekday in event_weekdays and (
+                    event["end_date"] is None or block_date <= event["end_date"]
+                ):
                     intervals.append(
                         (
                             event_start,
@@ -1710,7 +1710,14 @@ def _check_planned_block_conflicts(
                             event["title"],
                         )
                     )
-                if event_end < event_start and previous_weekday in event_weekdays:
+                if (
+                    event_end < event_start
+                    and previous_weekday in event_weekdays
+                    and (
+                        event["end_date"] is None
+                        or previous_date.isoformat() <= event["end_date"]
+                    )
+                ):
                     intervals.append(("00:00", event_end, event["title"]))
             busy_by_date[block_date] = intervals
         intervals = busy_by_date[block_date]
@@ -2024,6 +2031,65 @@ def save_schedule(
     )
     updated_at = time.time()
     with connect_db() as connection:
+        event_rows = connection.execute(
+            """
+            SELECT event_id AS id, title, category, weekdays_json,
+                   start_time AS start, end_time AS end, end_date
+            FROM recurring_events WHERE user_id = ?
+            """,
+            (user["id"],),
+        ).fetchall()
+        events = [
+            RecurringEvent(
+                id=row["id"],
+                title=row["title"],
+                category=row["category"],
+                weekdays=json.loads(row["weekdays_json"]),
+                start=row["start"],
+                end=row["end"],
+                end_date=date.fromisoformat(row["end_date"]) if row["end_date"] else None,
+            )
+            for row in event_rows
+        ]
+        planned_blocks = [
+            PlannedBlock(
+                id=row["block_id"],
+                title=row["title"],
+                date=date.fromisoformat(row["block_date"]),
+                start=row["start_time"],
+                end=row["end_time"],
+            )
+            for row in connection.execute(
+                """
+                SELECT block_id, title, block_date, start_time, end_time
+                FROM planned_blocks WHERE user_id = ?
+                """,
+                (user["id"],),
+            ).fetchall()
+        ]
+        for task in schedule.tasks:
+            if task.done or task.deadline_date is None or task.start_time is None:
+                continue
+            conflict = _find_task_time_conflict(
+                AssistantAddTask(
+                    title=task.title,
+                    duration=task.duration,
+                    deadline_date=task.deadline_date,
+                    start_time=task.start_time,
+                ),
+                [existing for existing in schedule.tasks if existing.id != task.id],
+                events,
+                planned_blocks,
+            )
+            if conflict is not None:
+                conflict_type, conflict_title = conflict
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"Задача «{task.title}» пересекается с {conflict_type} "
+                        f"«{conflict_title}»."
+                    ),
+                )
         connection.execute(
             """
             INSERT INTO user_schedule (user_id, tasks_json, updated_at)

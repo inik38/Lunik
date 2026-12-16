@@ -499,6 +499,47 @@ class AssistantScheduleTests(unittest.TestCase):
 
         self.assertIsNone(_find_task_time_conflict(task, [], [event], []))
 
+    def test_final_overnight_occurrence_conflicts_after_its_end_date(self) -> None:
+        event = RecurringEvent(
+            id=1,
+            title="Сон",
+            category="sleep",
+            weekdays=["Пн"],
+            start="22:30",
+            end="07:00",
+            end_date=date(2026, 12, 28),
+        )
+        task = AssistantAddTask(
+            title="Утренняя задача",
+            duration="30 минут",
+            deadline_date=date(2026, 12, 29),
+            start_time="01:00",
+        )
+
+        self.assertEqual(_find_task_time_conflict(task, [], [event], []), ("событие", "Сон"))
+
+    def test_task_conflict_checks_into_the_following_date(self) -> None:
+        task = AssistantAddTask(
+            title="Длинная задача",
+            duration="2 часа",
+            deadline_date=date(2026, 12, 28),
+            start_time="23:30",
+        )
+        next_day_task = ScheduleTask(
+            id=1,
+            title="Утренняя задача",
+            duration="30 минут",
+            deadline="Вт",
+            done=False,
+            deadline_date=date(2026, 12, 29),
+            start_time="00:30",
+        )
+
+        self.assertEqual(
+            _find_task_time_conflict(task, [next_day_task], [], []),
+            ("задача", "Утренняя задача"),
+        )
+
     def test_recurring_event_edit_and_delete_tools_require_existing_event_id(self) -> None:
         edit_tool = next(
             tool for tool in ASSISTANT_TOOLS
@@ -644,6 +685,37 @@ class AssistantScheduleMutationTests(unittest.TestCase):
         self.assertEqual(error.exception.status_code, 409)
         self.assertIn("задача «Старая задача»", error.exception.detail)
 
+    def test_schedule_save_rejects_overlapping_tasks_across_dates(self) -> None:
+        with self.assertRaises(server.HTTPException) as error:
+            server.save_schedule(
+                server.ScheduleUpdate(
+                    tasks=[
+                        ScheduleTask(
+                            id=1,
+                            title="Длинная задача",
+                            duration="2 часа",
+                            deadline="Пн",
+                            deadline_date=date(2026, 12, 28),
+                            start_time="23:30",
+                            done=False,
+                        ),
+                        ScheduleTask(
+                            id=2,
+                            title="Утренняя задача",
+                            duration="30 минут",
+                            deadline="Вт",
+                            deadline_date=date(2026, 12, 29),
+                            start_time="00:30",
+                            done=False,
+                        ),
+                    ]
+                ),
+                {"id": 1},
+            )
+
+        self.assertEqual(error.exception.status_code, 409)
+        self.assertIn("Длинная задача", error.exception.detail)
+
     def test_empty_weekly_plan_clears_all_planned_blocks(self) -> None:
         with database_connection() as connection:
             connection.execute(
@@ -694,14 +766,18 @@ class AssistantScheduleMutationTests(unittest.TestCase):
 
     def test_direct_weekly_plan_save_rejects_cross_midnight_event_conflict(self) -> None:
         block_date = date.today() + timedelta(days=1)
+        event_date = block_date - timedelta(days=1)
         with database_connection() as connection:
             connection.execute(
                 """
                 INSERT INTO recurring_events (
-                    user_id, event_id, title, category, weekdays_json, start_time, end_time
-                ) VALUES (1, 1, 'Сон', 'sleep', ?, '22:30', '07:00')
+                    user_id, event_id, title, category, weekdays_json, start_time, end_time, end_date
+                ) VALUES (1, 1, 'Сон', 'sleep', ?, '22:30', '07:00', ?)
                 """,
-                (json.dumps([server.WEEKDAYS[block_date.weekday() - 1]]),),
+                (
+                    json.dumps([server.WEEKDAYS[event_date.weekday()]]),
+                    event_date.isoformat(),
+                ),
             )
 
         with self.assertRaises(server.HTTPException) as error:
