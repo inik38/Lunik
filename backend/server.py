@@ -51,7 +51,7 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="Lunik authentication API", lifespan=lifespan)
+app = FastAPI(title="Smart Time authentication API", lifespan=lifespan)
 FRONTEND_DIST = BASE_DIR.parent / "frontend" / "dist"
 
 
@@ -1575,7 +1575,7 @@ def assistant_chat(
         {
             "role": "system",
             "content": (
-                "Ты — русскоязычный помощник-планировщик Lunik. Отвечай кратко и доброжелательно, "
+                "Ты — русскоязычный помощник-планировщик Smart Time. Отвечай кратко и доброжелательно, "
                 f"Сегодня у пользователя {today.isoformat()} ({WEEKDAY_NAMES[today.weekday()]}), "
                 f"часовой пояс {request.context.settings.timezone}. "
                 "используй данные расписания и настроек пользователя ниже как единственный источник "
