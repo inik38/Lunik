@@ -1,3 +1,4 @@
+import base64
 import json
 import sqlite3
 import tempfile
@@ -17,22 +18,32 @@ from server import (
     AssistantChatRequest,
     AssistantContext,
     PlannedBlock,
+    PushSubscriptionInput,
     RecurringEvent,
     RecurringEventUpdate,
     ScheduleCompletionUpdate,
     ScheduleTask,
+    TaskRescheduleRequest,
     UserSettings,
     WeeklyPlanProposal,
     _is_task_recommendation_request,
+    _is_quiet_time,
     _is_vague_near_future_date,
+    _due_reminder_key,
     _find_task_time_conflict,
     _resolve_task_deadline_date,
     _resolve_task_start_time,
+    _suggest_task_slots,
     apply_assistant_action,
     assistant_chat,
     get_settings,
     save_settings,
 )
+
+VALID_PUSH_KEYS = {
+    "p256dh": base64.urlsafe_b64encode(b"\x04" + b"x" * 64).decode().rstrip("="),
+    "auth": base64.urlsafe_b64encode(b"a" * 16).decode().rstrip("="),
+}
 
 
 @contextmanager
@@ -606,10 +617,16 @@ class AssistantScheduleMutationTests(unittest.TestCase):
                 preferred_workload="medium",
                 planning_notes="",
                 theme="light",
+                reminder_minutes_before=30,
+                quiet_hours_start="21:00",
+                quiet_hours_end="07:00",
             ),
             user,
         )
         self.assertEqual(get_settings(user)["settings"]["theme"], "light")
+        self.assertEqual(get_settings(user)["settings"]["reminder_minutes_before"], 30)
+        self.assertEqual(get_settings(user)["settings"]["quiet_hours_start"], "21:00")
+        self.assertEqual(get_settings(user)["settings"]["quiet_hours_end"], "07:00")
 
         save_settings(
             UserSettings(
@@ -633,6 +650,9 @@ class AssistantScheduleMutationTests(unittest.TestCase):
                 preferred_workload="medium",
                 planning_notes="",
                 theme="light",
+                reminder_minutes_before=30,
+                quiet_hours_start="21:00",
+                quiet_hours_end="07:00",
             ),
             user,
         )
@@ -652,6 +672,9 @@ class AssistantScheduleMutationTests(unittest.TestCase):
         )
 
         self.assertEqual(get_settings(user)["settings"]["theme"], "light")
+        self.assertEqual(get_settings(user)["settings"]["reminder_minutes_before"], 30)
+        self.assertEqual(get_settings(user)["settings"]["quiet_hours_start"], "21:00")
+        self.assertEqual(get_settings(user)["settings"]["quiet_hours_end"], "07:00")
 
     def test_delete_task_removes_it_instead_of_marking_it_done(self) -> None:
         tasks = [
@@ -997,6 +1020,274 @@ class AssistantScheduleMutationTests(unittest.TestCase):
 
         server.save_recurring_events(RecurringEventUpdate(events=[]), {"id": 1})
         self.assertEqual(server.get_schedule_completion({"id": 1}), {"completed": False})
+
+
+class ReminderScheduleTests(unittest.TestCase):
+    def test_push_subscriptions_reject_unknown_and_local_hosts(self) -> None:
+        for endpoint in (
+            "https://example.com/push",
+            "https://127.0.0.1/push",
+            "http://fcm.googleapis.com/push",
+        ):
+            with self.subTest(endpoint=endpoint), self.assertRaises(ValueError):
+                PushSubscriptionInput(
+                    endpoint=endpoint,
+                    keys=VALID_PUSH_KEYS,
+                )
+
+    def test_reminder_window_respects_start_and_default_deadline_time(self) -> None:
+        scheduled_task = ScheduleTask(
+            id=1,
+            title="Подготовить доклад",
+            duration="30 мин",
+            deadline="Ср",
+            deadline_date=date(2026, 12, 16),
+            start_time="12:00",
+            done=False,
+        )
+        self.assertEqual(
+            _due_reminder_key(
+                scheduled_task,
+                datetime(2026, 12, 16, 11, 45, tzinfo=timezone.utc),
+                15,
+            ),
+            "2026-12-16:12:00:15",
+        )
+        self.assertIsNone(
+            _due_reminder_key(
+                scheduled_task,
+                datetime(2026, 12, 16, 12, 1, tzinfo=timezone.utc),
+                15,
+            )
+        )
+        midnight_task = scheduled_task.model_copy(
+            update={"deadline_date": date(2026, 12, 17), "start_time": "00:00"}
+        )
+        self.assertEqual(
+            _due_reminder_key(
+                midnight_task,
+                datetime(2026, 12, 16, 23, 45, tzinfo=timezone.utc),
+                15,
+            ),
+            "2026-12-17:00:00:15",
+        )
+
+        task_without_time = scheduled_task.model_copy(update={"start_time": None})
+        self.assertEqual(
+            _due_reminder_key(
+                task_without_time,
+                datetime(2026, 12, 16, 9, 0, tzinfo=timezone.utc),
+                15,
+            ),
+            "2026-12-16:09:00:15",
+        )
+        self.assertIsNone(
+            _due_reminder_key(
+                task_without_time,
+                datetime(2026, 12, 16, 8, 59, tzinfo=timezone.utc),
+                15,
+            )
+        )
+
+    def test_quiet_hours_support_overnight_and_same_day_ranges(self) -> None:
+        self.assertTrue(
+            _is_quiet_time(datetime(2026, 12, 16, 23, 0), "22:00", "08:00")
+        )
+        self.assertTrue(
+            _is_quiet_time(datetime(2026, 12, 16, 7, 59), "22:00", "08:00")
+        )
+        self.assertFalse(
+            _is_quiet_time(datetime(2026, 12, 16, 8, 0), "22:00", "08:00")
+        )
+        self.assertTrue(
+            _is_quiet_time(datetime(2026, 12, 16, 13, 0), "12:00", "14:00")
+        )
+
+    def test_reschedule_slots_skip_tasks_events_and_planned_blocks(self) -> None:
+        task = ScheduleTask(
+            id=1,
+            title="Домашняя работа",
+            duration="30 мин",
+            deadline="Ср",
+            deadline_date=date(2026, 12, 16),
+            done=False,
+        )
+        existing_task = task.model_copy(
+            update={"id": 2, "title": "Уроки", "start_time": "09:00"}
+        )
+        event = RecurringEvent(
+            id=1,
+            title="Школа",
+            category="school",
+            weekdays=["Ср"],
+            start="08:00",
+            end="09:00",
+        )
+        planned_block = PlannedBlock(
+            id=1,
+            title="Тренировка",
+            date=date(2026, 12, 16),
+            start="09:30",
+            end="10:30",
+        )
+
+        slots = _suggest_task_slots(
+            task,
+            [task, existing_task],
+            [event],
+            [planned_block],
+            datetime(2026, 12, 16, 7, 30, tzinfo=timezone.utc),
+        )
+
+        self.assertEqual(slots[0], {"date": "2026-12-16", "start_time": "10:30"})
+        self.assertEqual(len(slots), 3)
+
+
+class PushReminderDeliveryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_directory = tempfile.TemporaryDirectory()
+        self.database_path = Path(self.temp_directory.name) / "push.sqlite3"
+        self.database_patch = patch("server.DATABASE_PATH", self.database_path)
+        self.database_patch.start()
+        server.initialize_database()
+        with database_connection() as connection:
+            connection.execute(
+                "INSERT INTO users (id, username, password_hash, created_at) VALUES (1, ?, ?, ?)",
+                ("planner", "unused", 0),
+            )
+            connection.execute(
+                """
+                INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth, created_at)
+                VALUES (1, 'https://push.example.test/1', 'public-key', 'auth-key', 0)
+                """
+            )
+
+    def tearDown(self) -> None:
+        self.database_patch.stop()
+        self.temp_directory.cleanup()
+
+    def test_due_push_is_sent_once_per_task_and_subscription(self) -> None:
+        task = ScheduleTask(
+            id=5,
+            title="Подготовить доклад",
+            duration="30 мин",
+            deadline="Ср",
+            deadline_date=date(2026, 12, 16),
+            start_time="12:00",
+            done=False,
+        )
+        save_settings(
+            UserSettings(
+                timezone="UTC",
+                preferred_study_time="any",
+                schedule_flexibility="medium",
+                preferred_workload="medium",
+                planning_notes="",
+            ),
+            {"id": 1},
+        )
+        server.save_schedule(server.ScheduleUpdate(tasks=[task]), {"id": 1})
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                current = cls(2026, 12, 16, 11, 45)
+                return current.replace(tzinfo=tz) if tz else current
+
+        with (
+            patch("server.VAPID_PRIVATE_KEY", "private-key"),
+            patch("server.VAPID_PUBLIC_KEY", "public-key"),
+            patch("server.VAPID_SUBJECT", "mailto:test@example.test"),
+            patch("server.datetime", FixedDateTime),
+            patch("server.webpush") as send_push,
+        ):
+            server._send_due_reminders()
+            server._send_due_reminders()
+
+        self.assertEqual(send_push.call_count, 1)
+        payload = json.loads(send_push.call_args.kwargs["data"])
+        self.assertEqual(payload["taskId"], 5)
+        self.assertEqual(payload["url"], "/?rescheduleTask=5")
+        with database_connection() as connection:
+            delivery = connection.execute(
+                "SELECT status FROM reminder_deliveries WHERE user_id = 1"
+            ).fetchone()
+        self.assertEqual(delivery["status"], "sent")
+
+    def test_subscription_saves_timezone_with_push_preferences(self) -> None:
+        subscription = PushSubscriptionInput(
+            endpoint="https://fcm.googleapis.com/device-2",
+            keys=VALID_PUSH_KEYS,
+            timezone="Asia/Tokyo",
+        )
+        with (
+            patch("server.VAPID_PRIVATE_KEY", "private-key"),
+            patch("server.VAPID_PUBLIC_KEY", "public-key"),
+            patch("server.VAPID_SUBJECT", "mailto:test@example.test"),
+        ):
+            result = server.save_push_subscription(subscription, {"id": 1})
+
+        self.assertEqual(result, {"subscribed": True})
+        self.assertEqual(get_settings({"id": 1})["settings"]["timezone"], "Asia/Tokyo")
+        self.assertTrue(server.get_push_status({"id": 1})["subscribed"])
+
+    def test_due_reminders_endpoint_returns_current_tasks(self) -> None:
+        task = ScheduleTask(
+            id=9,
+            title="Повторить тему",
+            duration="30 мин",
+            deadline="Ср",
+            deadline_date=date(2026, 12, 16),
+            start_time="12:00",
+            done=False,
+        )
+        save_settings(
+            UserSettings(
+                timezone="UTC",
+                preferred_study_time="any",
+                schedule_flexibility="medium",
+                preferred_workload="medium",
+                planning_notes="",
+            ),
+            {"id": 1},
+        )
+        server.save_schedule(server.ScheduleUpdate(tasks=[task]), {"id": 1})
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                current = cls(2026, 12, 16, 11, 45)
+                return current.replace(tzinfo=tz) if tz else current
+
+        with patch("server.datetime", FixedDateTime):
+            result = server.get_due_reminders({"id": 1})
+
+        self.assertEqual(len(result["reminders"]), 1)
+        self.assertEqual(result["reminders"][0]["task"]["title"], task.title)
+
+    def test_task_reschedule_persists_the_selected_slot(self) -> None:
+        due_date = date.today() + timedelta(days=2)
+        task = ScheduleTask(
+            id=8,
+            title="Подготовиться к экзамену",
+            duration="45 мин",
+            deadline=server.WEEKDAYS[due_date.weekday()],
+            deadline_date=due_date,
+            start_time="12:00",
+            done=False,
+        )
+        server.save_schedule(server.ScheduleUpdate(tasks=[task]), {"id": 1})
+        moved_date = due_date + timedelta(days=1)
+
+        result = server.reschedule_task(
+            task.id,
+            TaskRescheduleRequest(deadline_date=moved_date, start_time="14:30"),
+            {"id": 1},
+        )
+
+        self.assertEqual(result["task"]["deadline_date"], moved_date.isoformat())
+        self.assertEqual(result["task"]["start_time"], "14:30")
+        self.assertEqual(server._get_user_schedule_tasks(1)[0].deadline_date, moved_date)
 
 
 class PlannedBlockMigrationTests(unittest.TestCase):

@@ -1,6 +1,11 @@
+import asyncio
+import base64
+import binascii
 import hashlib
 import hmac
+import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
@@ -11,9 +16,10 @@ import urllib.request
 import uuid
 from collections.abc import Generator
 from contextlib import asynccontextmanager, contextmanager
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time as datetime_time, timedelta, timezone as datetime_timezone
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import load_dotenv
@@ -21,6 +27,7 @@ from fastapi import Cookie, Depends, FastAPI, HTTPException, Response, status
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
+from pywebpush import WebPushException, webpush
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR.parent / ".env")
@@ -41,14 +48,27 @@ GEMINI_MODEL = os.getenv(
     "GEMINI_MODEL",
     os.getenv("OPENROUTER_MODEL", "gemini-3.8-flash"),
 ).removeprefix("google/")
+VAPID_PRIVATE_KEY = os.getenv("LUNIK_VAPID_PRIVATE_KEY", "").strip()
+VAPID_PUBLIC_KEY = os.getenv("LUNIK_VAPID_PUBLIC_KEY", "").strip()
+VAPID_SUBJECT = os.getenv("LUNIK_VAPID_SUBJECT", "").strip()
+REMINDER_POLL_SECONDS = 30
 WEEKDAYS = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
 WEEKDAY_NAMES = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     initialize_database()
-    yield
+    reminder_task = asyncio.create_task(_reminder_dispatch_loop())
+    try:
+        yield
+    finally:
+        reminder_task.cancel()
+        try:
+            await reminder_task
+        except asyncio.CancelledError:
+            pass
 
 
 app = FastAPI(title="Smart Time authentication API", lifespan=lifespan)
@@ -107,6 +127,90 @@ class ScheduleCompletionUpdate(BaseModel):
     completed: bool
 
 
+class PushSubscriptionKeys(BaseModel):
+    p256dh: str = Field(min_length=1, max_length=200)
+    auth: str = Field(min_length=1, max_length=100)
+
+    @field_validator("p256dh")
+    @classmethod
+    def validate_p256dh(cls, value: str) -> str:
+        try:
+            decoded = base64.b64decode(
+                value + "=" * (-len(value) % 4),
+                altchars=b"-_",
+                validate=True,
+            )
+        except (binascii.Error, ValueError) as error:
+            raise ValueError("Push-ключ p256dh имеет неверный формат") from error
+        if len(decoded) != 65 or decoded[0] != 4:
+            raise ValueError("Push-ключ p256dh имеет неверный формат")
+        return value
+
+    @field_validator("auth")
+    @classmethod
+    def validate_auth(cls, value: str) -> str:
+        try:
+            decoded = base64.b64decode(
+                value + "=" * (-len(value) % 4),
+                altchars=b"-_",
+                validate=True,
+            )
+        except (binascii.Error, ValueError) as error:
+            raise ValueError("Push-ключ auth имеет неверный формат") from error
+        if len(decoded) != 16:
+            raise ValueError("Push-ключ auth имеет неверный формат")
+        return value
+
+
+class PushSubscriptionInput(BaseModel):
+    endpoint: str = Field(min_length=1, max_length=2048)
+    keys: PushSubscriptionKeys
+    timezone: str = Field(default="UTC", min_length=1, max_length=64)
+
+    @field_validator("endpoint")
+    @classmethod
+    def validate_endpoint(cls, value: str) -> str:
+        parsed = urlsplit(value)
+        if parsed.scheme != "https" or not parsed.hostname:
+            raise ValueError("Push endpoint должен использовать HTTPS")
+        if parsed.username or parsed.password or parsed.port not in (None, 443):
+            raise ValueError("Push endpoint содержит недопустимый адрес")
+        hostname = parsed.hostname.rstrip(".").casefold()
+        if hostname == "localhost" or hostname.endswith(".localhost"):
+            raise ValueError("Локальные push endpoint не поддерживаются")
+        known_push_service = (
+            hostname == "fcm.googleapis.com"
+            or hostname.endswith(".notify.windows.com")
+            or hostname == "updates.push.services.mozilla.com"
+            or hostname.endswith(".push.services.mozilla.com")
+            or hostname == "web.push.apple.com"
+            or hostname.endswith(".push.apple.com")
+        )
+        if not known_push_service:
+            raise ValueError("Push endpoint не принадлежит поддерживаемому push-сервису")
+        try:
+            address = ipaddress.ip_address(hostname)
+        except ValueError:
+            return value
+        if not address.is_global:
+            raise ValueError("Push endpoint должен быть публичным")
+        return value
+
+    @field_validator("timezone")
+    @classmethod
+    def validate_timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except ZoneInfoNotFoundError as error:
+            raise ValueError("Укажите корректный часовой пояс IANA") from error
+        return value
+
+
+class TaskRescheduleRequest(BaseModel):
+    deadline_date: date
+    start_time: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+
 class UserSettings(BaseModel):
     timezone: str = Field(min_length=1, max_length=64)
     preferred_study_time: Literal["morning", "day", "evening", "any"]
@@ -114,6 +218,9 @@ class UserSettings(BaseModel):
     preferred_workload: Literal["low", "medium", "high"]
     planning_notes: str = Field(max_length=1000)
     theme: Literal["dark", "light"] = "dark"
+    reminder_minutes_before: Literal[5, 10, 15, 30, 60] = 15
+    quiet_hours_start: str = Field(default="22:00", pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    quiet_hours_end: str = Field(default="08:00", pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 
     @field_validator("timezone")
     @classmethod
@@ -541,7 +648,27 @@ def initialize_database() -> None:
                 preferred_workload TEXT NOT NULL,
                 planning_notes TEXT NOT NULL,
                 theme TEXT NOT NULL DEFAULT 'dark',
+                reminder_minutes_before INTEGER NOT NULL DEFAULT 15,
+                quiet_hours_start TEXT NOT NULL DEFAULT '22:00',
+                quiet_hours_end TEXT NOT NULL DEFAULT '08:00',
                 updated_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS push_subscriptions (
+                subscription_id INTEGER PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                endpoint TEXT NOT NULL UNIQUE,
+                p256dh TEXT NOT NULL,
+                auth TEXT NOT NULL,
+                created_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS reminder_deliveries (
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                task_id INTEGER NOT NULL,
+                reminder_key TEXT NOT NULL,
+                subscription_id INTEGER NOT NULL REFERENCES push_subscriptions(subscription_id) ON DELETE CASCADE,
+                status TEXT NOT NULL DEFAULT 'sending',
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (user_id, task_id, reminder_key, subscription_id)
             );
             CREATE TABLE IF NOT EXISTS recurring_events (
                 user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -609,6 +736,9 @@ def initialize_database() -> None:
             "ALTER TABLE user_settings ADD COLUMN preferred_study_time TEXT NOT NULL DEFAULT 'any'",
             "ALTER TABLE user_settings ADD COLUMN schedule_flexibility TEXT NOT NULL DEFAULT 'medium'",
             "ALTER TABLE user_settings ADD COLUMN theme TEXT NOT NULL DEFAULT 'dark'",
+            "ALTER TABLE user_settings ADD COLUMN reminder_minutes_before INTEGER NOT NULL DEFAULT 15",
+            "ALTER TABLE user_settings ADD COLUMN quiet_hours_start TEXT NOT NULL DEFAULT '22:00'",
+            "ALTER TABLE user_settings ADD COLUMN quiet_hours_end TEXT NOT NULL DEFAULT '08:00'",
         ):
             column = statement.split(" ADD COLUMN ", 1)[1].split(" ", 1)[0]
             if column not in settings_columns:
@@ -623,6 +753,17 @@ def initialize_database() -> None:
         }
         if "end_date" not in recurring_event_columns:
             connection.execute("ALTER TABLE recurring_events ADD COLUMN end_date TEXT")
+        delivery_columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(reminder_deliveries)").fetchall()
+        }
+        if "status" not in delivery_columns:
+            connection.execute(
+                "ALTER TABLE reminder_deliveries ADD COLUMN status TEXT NOT NULL DEFAULT 'sent'"
+            )
+        if "updated_at" not in delivery_columns:
+            connection.execute(
+                "ALTER TABLE reminder_deliveries ADD COLUMN updated_at REAL NOT NULL DEFAULT 0"
+            )
         today = date.today()
         legacy_blocks = connection.execute(
             "SELECT user_id, block_id, day FROM planned_blocks WHERE block_date IS NULL"
@@ -763,7 +904,8 @@ def get_settings(user: Annotated[sqlite3.Row, Depends(current_user)]) -> dict[st
         settings = connection.execute(
             """
             SELECT timezone, preferred_study_time,
-                   schedule_flexibility, preferred_workload, planning_notes, theme
+                   schedule_flexibility, preferred_workload, planning_notes, theme,
+                   reminder_minutes_before, quiet_hours_start, quiet_hours_end
             FROM user_settings WHERE user_id = ?
             """,
             (user["id"],),
@@ -778,6 +920,9 @@ def get_settings(user: Annotated[sqlite3.Row, Depends(current_user)]) -> dict[st
                 "preferred_workload": "medium",
                 "planning_notes": "",
                 "theme": "dark",
+                "reminder_minutes_before": 15,
+                "quiet_hours_start": "22:00",
+                "quiet_hours_end": "08:00",
             },
             "initialized": False,
         }
@@ -792,21 +937,40 @@ def save_settings(
     updated_at = time.time()
     with connect_db() as connection:
         theme = settings.theme
-        if "theme" not in settings.model_fields_set:
+        reminder_minutes_before = settings.reminder_minutes_before
+        quiet_hours_start = settings.quiet_hours_start
+        quiet_hours_end = settings.quiet_hours_end
+        if not {
+            "theme",
+            "reminder_minutes_before",
+            "quiet_hours_start",
+            "quiet_hours_end",
+        }.issubset(settings.model_fields_set):
             existing_settings = connection.execute(
-                "SELECT theme FROM user_settings WHERE user_id = ?",
+                """
+                SELECT theme, reminder_minutes_before, quiet_hours_start, quiet_hours_end
+                FROM user_settings WHERE user_id = ?
+                """,
                 (user["id"],),
             ).fetchone()
             if existing_settings is not None:
-                theme = existing_settings["theme"]
+                if "theme" not in settings.model_fields_set:
+                    theme = existing_settings["theme"]
+                if "reminder_minutes_before" not in settings.model_fields_set:
+                    reminder_minutes_before = existing_settings["reminder_minutes_before"]
+                if "quiet_hours_start" not in settings.model_fields_set:
+                    quiet_hours_start = existing_settings["quiet_hours_start"]
+                if "quiet_hours_end" not in settings.model_fields_set:
+                    quiet_hours_end = existing_settings["quiet_hours_end"]
 
         connection.execute(
             """
             INSERT INTO user_settings (
                 user_id, timezone, sleep_start, sleep_end, focus_block_minutes,
                 break_minutes, preferred_workload, planning_notes,
-                preferred_study_time, schedule_flexibility, theme, updated_at
-            ) VALUES (?, ?, '22:30', '07:00', 45, 10, ?, ?, ?, ?, ?, ?)
+                preferred_study_time, schedule_flexibility, theme,
+                reminder_minutes_before, quiet_hours_start, quiet_hours_end, updated_at
+            ) VALUES (?, ?, '22:30', '07:00', 45, 10, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 timezone = excluded.timezone,
                 preferred_workload = excluded.preferred_workload,
@@ -814,6 +978,9 @@ def save_settings(
                 preferred_study_time = excluded.preferred_study_time,
                 schedule_flexibility = excluded.schedule_flexibility,
                 theme = excluded.theme,
+                reminder_minutes_before = excluded.reminder_minutes_before,
+                quiet_hours_start = excluded.quiet_hours_start,
+                quiet_hours_end = excluded.quiet_hours_end,
                 updated_at = excluded.updated_at
             """,
             (
@@ -824,10 +991,118 @@ def save_settings(
                 settings.preferred_study_time,
                 settings.schedule_flexibility,
                 theme,
+                reminder_minutes_before,
+                quiet_hours_start,
+                quiet_hours_end,
                 updated_at,
             ),
         )
     return {"saved": True, "updated_at": updated_at}
+
+
+@app.get("/api/push/status")
+def get_push_status(user: Annotated[sqlite3.Row, Depends(current_user)]) -> dict[str, object]:
+    with connect_db() as connection:
+        row = connection.execute(
+            "SELECT COUNT(*) AS subscription_count FROM push_subscriptions WHERE user_id = ?",
+            (user["id"],),
+        ).fetchone()
+    return {
+        "configured": bool(VAPID_PRIVATE_KEY and VAPID_PUBLIC_KEY and VAPID_SUBJECT),
+        "subscribed": row["subscription_count"] > 0,
+    }
+
+
+@app.get("/api/push/public-key")
+def get_push_public_key(
+    _: Annotated[sqlite3.Row, Depends(current_user)],
+) -> dict[str, str]:
+    if not (VAPID_PRIVATE_KEY and VAPID_PUBLIC_KEY and VAPID_SUBJECT):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Push-уведомления пока не настроены на сервере",
+        )
+    return {"public_key": VAPID_PUBLIC_KEY}
+
+
+@app.post("/api/push/subscriptions", status_code=status.HTTP_201_CREATED)
+def save_push_subscription(
+    subscription: PushSubscriptionInput,
+    user: Annotated[sqlite3.Row, Depends(current_user)],
+) -> dict[str, bool]:
+    if not (VAPID_PRIVATE_KEY and VAPID_PUBLIC_KEY and VAPID_SUBJECT):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Push-уведомления пока не настроены на сервере",
+        )
+    saved_settings = get_settings(user)["settings"]
+    saved_settings["timezone"] = subscription.timezone
+    save_settings(UserSettings.model_validate(saved_settings), user)
+    with connect_db() as connection:
+        connection.execute(
+            """
+            INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(endpoint) DO UPDATE SET
+                user_id = excluded.user_id,
+                p256dh = excluded.p256dh,
+                auth = excluded.auth,
+                created_at = excluded.created_at
+            """,
+            (
+                user["id"],
+                subscription.endpoint,
+                subscription.keys.p256dh,
+                subscription.keys.auth,
+                time.time(),
+            ),
+        )
+    return {"subscribed": True}
+
+
+@app.delete("/api/push/subscriptions")
+def delete_push_subscriptions(
+    user: Annotated[sqlite3.Row, Depends(current_user)],
+) -> dict[str, bool]:
+    with connect_db() as connection:
+        connection.execute("DELETE FROM push_subscriptions WHERE user_id = ?", (user["id"],))
+    return {"subscribed": False}
+
+
+@app.get("/api/reminders/due")
+def get_due_reminders(
+    user: Annotated[sqlite3.Row, Depends(current_user)],
+    timezone: str | None = None,
+) -> dict[str, object]:
+    settings = get_settings(user)["settings"]
+    try:
+        timezone_info = ZoneInfo(timezone or str(settings["timezone"]))
+    except ZoneInfoNotFoundError as error:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Укажите корректный часовой пояс IANA",
+        ) from error
+    local_now = datetime.now(timezone_info)
+    if _is_quiet_time(
+        local_now,
+        str(settings["quiet_hours_start"]),
+        str(settings["quiet_hours_end"]),
+    ):
+        return {"reminders": []}
+
+    reminders = []
+    for task in _get_user_schedule_tasks(user["id"]):
+        reminder_key = _due_reminder_key(
+            task,
+            local_now,
+            int(settings["reminder_minutes_before"]),
+        )
+        if reminder_key is not None:
+            reminders.append({
+                "key": f"{task.id}:{reminder_key}",
+                "task": task.model_dump(mode="json"),
+            })
+    return {"reminders": reminders}
 
 
 @app.get("/api/sleep-logs")
@@ -1178,6 +1453,27 @@ def _get_user_recurring_events(user_id: int) -> list[RecurringEvent]:
     ]
 
 
+def _get_user_planned_blocks(user_id: int) -> list[PlannedBlock]:
+    with connect_db() as connection:
+        rows = connection.execute(
+            """
+            SELECT block_id AS id, title, block_date AS date, start_time AS start, end_time AS end
+            FROM planned_blocks WHERE user_id = ?
+            """,
+            (user_id,),
+        ).fetchall()
+    return [
+        PlannedBlock(
+            id=row["id"],
+            title=row["title"],
+            date=date.fromisoformat(row["date"]),
+            start=row["start"],
+            end=row["end"],
+        )
+        for row in rows
+    ]
+
+
 def _is_recurring_event_delete_request(message: str) -> bool:
     text = message.casefold()
     return bool(
@@ -1265,6 +1561,207 @@ def _task_interval(task: ScheduleTask | AssistantAddTask) -> tuple[int, int] | N
     return start, start + duration
 
 
+def _is_quiet_time(moment: datetime, quiet_start: str, quiet_end: str) -> bool:
+    start = datetime_time.fromisoformat(quiet_start)
+    end = datetime_time.fromisoformat(quiet_end)
+    current = moment.timetz().replace(tzinfo=None)
+    if start == end:
+        return False
+    if start < end:
+        return start <= current < end
+    return current >= start or current < end
+
+
+def _due_reminder_key(
+    task: ScheduleTask,
+    local_now: datetime,
+    reminder_minutes_before: int,
+) -> str | None:
+    if task.done or task.deadline_date is None:
+        return None
+
+    if task.start_time is None:
+        if (
+            task.deadline_date != local_now.date()
+            or local_now.timetz().replace(tzinfo=None) < datetime_time(9, 0)
+        ):
+            return None
+    else:
+        start = datetime.combine(
+            task.deadline_date,
+            datetime_time.fromisoformat(task.start_time),
+            tzinfo=local_now.tzinfo,
+        )
+        if not (start - timedelta(minutes=reminder_minutes_before) <= local_now < start):
+            return None
+
+    return f"{task.deadline_date.isoformat()}:{task.start_time or '09:00'}:{reminder_minutes_before}"
+
+
+def _send_due_reminders() -> None:
+    if not (VAPID_PRIVATE_KEY and VAPID_PUBLIC_KEY and VAPID_SUBJECT):
+        return
+
+    with connect_db() as connection:
+        subscriptions = connection.execute(
+            """
+            SELECT push_subscriptions.subscription_id, push_subscriptions.user_id,
+                   push_subscriptions.endpoint, push_subscriptions.p256dh,
+                   push_subscriptions.auth, user_schedule.tasks_json,
+                   user_settings.timezone, user_settings.reminder_minutes_before,
+                   user_settings.quiet_hours_start, user_settings.quiet_hours_end
+            FROM push_subscriptions
+            JOIN user_schedule ON user_schedule.user_id = push_subscriptions.user_id
+            LEFT JOIN user_settings ON user_settings.user_id = push_subscriptions.user_id
+            """
+        ).fetchall()
+
+    now_utc = datetime.now(datetime_timezone.utc)
+    for subscription in subscriptions:
+        try:
+            timezone_info = ZoneInfo(subscription["timezone"] or "UTC")
+            local_now = now_utc.astimezone(timezone_info)
+            tasks = [
+                ScheduleTask.model_validate(task)
+                for task in json.loads(subscription["tasks_json"])
+            ]
+            reminder_minutes = subscription["reminder_minutes_before"] or 15
+            quiet_start = subscription["quiet_hours_start"] or "22:00"
+            quiet_end = subscription["quiet_hours_end"] or "08:00"
+            if _is_quiet_time(local_now, quiet_start, quiet_end):
+                continue
+        except (ValueError, TypeError, ZoneInfoNotFoundError) as error:
+            logger.error(
+                "Could not read reminder settings for user %s: %s",
+                subscription["user_id"],
+                error,
+            )
+            continue
+
+        for task in tasks:
+            reminder_key = _due_reminder_key(task, local_now, reminder_minutes)
+            if reminder_key is None:
+                continue
+
+            claimed_at = time.time()
+            with connect_db() as connection:
+                inserted = connection.execute(
+                    """
+                    INSERT OR IGNORE INTO reminder_deliveries
+                        (user_id, task_id, reminder_key, subscription_id, status, updated_at)
+                    VALUES (?, ?, ?, ?, 'sending', ?)
+                    """,
+                    (
+                        subscription["user_id"],
+                        task.id,
+                        reminder_key,
+                        subscription["subscription_id"],
+                        claimed_at,
+                    ),
+                )
+                if inserted.rowcount == 0:
+                    reclaimed = connection.execute(
+                        """
+                        UPDATE reminder_deliveries
+                        SET status = 'sending', updated_at = ?
+                        WHERE user_id = ? AND task_id = ? AND reminder_key = ?
+                          AND subscription_id = ? AND status IN ('sending', 'failed')
+                          AND updated_at < ?
+                        """,
+                        (
+                            claimed_at,
+                            subscription["user_id"],
+                            task.id,
+                            reminder_key,
+                            subscription["subscription_id"],
+                            claimed_at - 300,
+                        ),
+                    )
+                    if reclaimed.rowcount == 0:
+                        continue
+
+            payload = json.dumps(
+                {
+                    "title": "Напоминание о задаче",
+                    "body": task.title,
+                    "taskId": task.id,
+                    "url": f"/?rescheduleTask={task.id}",
+                },
+                ensure_ascii=False,
+            )
+            try:
+                webpush(
+                    subscription_info={
+                        "endpoint": subscription["endpoint"],
+                        "keys": {
+                            "p256dh": subscription["p256dh"],
+                            "auth": subscription["auth"],
+                        },
+                    },
+                    data=payload,
+                    vapid_private_key=VAPID_PRIVATE_KEY,
+                    vapid_claims={"sub": VAPID_SUBJECT},
+                    ttl=3600,
+                    timeout=10,
+                )
+            except (WebPushException, OSError, ValueError, TypeError) as error:
+                response = error.response if isinstance(error, WebPushException) else None
+                if response is not None and response.status_code in {404, 410}:
+                    with connect_db() as connection:
+                        connection.execute(
+                            "DELETE FROM push_subscriptions WHERE subscription_id = ?",
+                            (subscription["subscription_id"],),
+                        )
+                else:
+                    with connect_db() as connection:
+                        connection.execute(
+                            """
+                            UPDATE reminder_deliveries
+                            SET status = 'failed', updated_at = ?
+                            WHERE user_id = ? AND task_id = ? AND reminder_key = ?
+                              AND subscription_id = ?
+                            """,
+                            (
+                                time.time(),
+                                subscription["user_id"],
+                                task.id,
+                                reminder_key,
+                                subscription["subscription_id"],
+                            ),
+                        )
+                    logger.warning(
+                        "Push delivery failed for user %s (status %s)",
+                        subscription["user_id"],
+                        response.status_code if response is not None else "unknown",
+                    )
+                continue
+
+            with connect_db() as connection:
+                connection.execute(
+                    """
+                    UPDATE reminder_deliveries SET status = 'sent', updated_at = ?
+                    WHERE user_id = ? AND task_id = ? AND reminder_key = ?
+                      AND subscription_id = ?
+                    """,
+                    (
+                        time.time(),
+                        subscription["user_id"],
+                        task.id,
+                        reminder_key,
+                        subscription["subscription_id"],
+                    ),
+                )
+
+
+async def _reminder_dispatch_loop() -> None:
+    while True:
+        try:
+            await asyncio.to_thread(_send_due_reminders)
+        except sqlite3.Error:
+            logger.exception("Reminder dispatcher could not access the database")
+        await asyncio.sleep(REMINDER_POLL_SECONDS)
+
+
 def _find_task_time_conflict(
     task: AssistantAddTask,
     tasks: list[ScheduleTask],
@@ -1316,6 +1813,48 @@ def _find_task_time_conflict(
             return "плановый блок", block.title
 
     return None
+
+
+def _suggest_task_slots(
+    task: ScheduleTask,
+    tasks: list[ScheduleTask],
+    events: list[RecurringEvent],
+    planned_blocks: list[PlannedBlock],
+    now: datetime,
+) -> list[dict[str, str]]:
+    duration = _parse_duration_minutes(task.duration)
+    if duration is None or task.done:
+        return []
+
+    slots: list[dict[str, str]] = []
+    for day_offset in range(8):
+        candidate_date = now.date() + timedelta(days=day_offset)
+        first_minute = 8 * 60
+        if day_offset == 0:
+            current_minute = now.hour * 60 + now.minute
+            first_minute = max(first_minute, ((current_minute + 29) // 30) * 30)
+
+        for start_minute in range(first_minute, 21 * 60, 30):
+            if start_minute + duration > 21 * 60:
+                continue
+            start_time = f"{start_minute // 60:02d}:{start_minute % 60:02d}"
+            candidate = AssistantAddTask(
+                title=task.title,
+                duration=task.duration,
+                deadline_date=candidate_date,
+                start_time=start_time,
+            )
+            if _find_task_time_conflict(
+                candidate,
+                [existing for existing in tasks if existing.id != task.id],
+                events,
+                planned_blocks,
+            ) is not None:
+                continue
+            slots.append({"date": candidate_date.isoformat(), "start_time": start_time})
+            if len(slots) == 3:
+                return slots
+    return slots
 
 
 def _is_task_recommendation_request(message: str) -> bool:
@@ -2119,6 +2658,80 @@ def save_schedule(
             (user["id"], tasks_json, updated_at),
         )
     return {"saved": True, "updated_at": updated_at}
+
+
+@app.get("/api/tasks/{task_id}/reschedule-slots")
+def get_task_reschedule_slots(
+    task_id: int,
+    user: Annotated[sqlite3.Row, Depends(current_user)],
+) -> dict[str, object]:
+    tasks = _get_user_schedule_tasks(user["id"])
+    task = next((item for item in tasks if item.id == task_id), None)
+    if task is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Задача не найдена")
+    if task.done:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Выполненную задачу нельзя перенести",
+        )
+
+    settings = get_settings(user)["settings"]
+    try:
+        timezone_info = ZoneInfo(str(settings["timezone"]))
+    except ZoneInfoNotFoundError as error:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="В настройках указан некорректный часовой пояс",
+        ) from error
+    slots = _suggest_task_slots(
+        task,
+        tasks,
+        _get_user_recurring_events(user["id"]),
+        _get_user_planned_blocks(user["id"]),
+        datetime.now(timezone_info),
+    )
+    return {"task": task.model_dump(mode="json"), "slots": slots}
+
+
+@app.post("/api/tasks/{task_id}/reschedule")
+def reschedule_task(
+    task_id: int,
+    update: TaskRescheduleRequest,
+    user: Annotated[sqlite3.Row, Depends(current_user)],
+) -> dict[str, object]:
+    tasks = _get_user_schedule_tasks(user["id"])
+    task_index = next((index for index, item in enumerate(tasks) if item.id == task_id), None)
+    if task_index is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Задача не найдена")
+    task = tasks[task_index]
+    if task.done:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Выполненную задачу нельзя перенести",
+        )
+    settings = get_settings(user)["settings"]
+    timezone_info = ZoneInfo(str(settings["timezone"]))
+    start = datetime.combine(
+        update.deadline_date,
+        datetime_time.fromisoformat(update.start_time),
+        tzinfo=timezone_info,
+    )
+    if start <= datetime.now(timezone_info):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Нельзя перенести задачу на прошедшее время",
+        )
+
+    moved_task = task.model_copy(
+        update={
+            "deadline_date": update.deadline_date,
+            "deadline": WEEKDAYS[update.deadline_date.weekday()],
+            "start_time": update.start_time,
+        }
+    )
+    tasks[task_index] = moved_task
+    result = save_schedule(ScheduleUpdate(tasks=tasks), user)
+    return {"saved": result["saved"], "task": moved_task.model_dump(mode="json")}
 
 
 @app.put("/api/onboarding")
