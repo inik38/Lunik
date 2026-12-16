@@ -33,7 +33,8 @@ DATABASE_PATH = (
 SESSION_COOKIE = "lunik_session"
 SESSION_LIFETIME_SECONDS = 14 * 24 * 60 * 60
 PASSWORD_HASH_ROUNDS = 600_000
-COOKIE_SECURE = os.getenv("LUNIK_AUTH_COOKIE_SECURE", "").lower() in {"1", "true", "yes"}
+COOKIE_SECURE_SETTING = os.getenv("LUNIK_AUTH_COOKIE_SECURE", "").strip().lower()
+COOKIE_SECURE = COOKIE_SECURE_SETTING not in {"0", "false", "no", "off"}
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("OPENROUTER_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv(
@@ -244,6 +245,7 @@ class AssistantContext(BaseModel):
 class AssistantChatRequest(BaseModel):
     messages: list[AssistantChatMessage] = Field(min_length=1, max_length=20)
     context: AssistantContext
+    external_sharing_consent: bool = False
 
 
 class AssistantActionRequest(BaseModel):
@@ -1540,6 +1542,15 @@ def assistant_chat(
             "proposals": proposals,
             "model": "local",
         }
+
+    if not request.external_sharing_consent:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Перед отправкой в внешний AI-сервис требуется согласие "
+                "на передачу данных расписания."
+            ),
+        )
 
     context_data = request.context.model_dump(mode="json")
     context_data["tasks"] = [task.model_dump(mode="json") for task in tasks]
