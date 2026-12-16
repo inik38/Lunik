@@ -8,10 +8,12 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+from fastapi import HTTPException
 import server
 from server import (
     ASSISTANT_TOOLS,
     AssistantActionRequest,
+    AssistantAddTask,
     AssistantChatMessage,
     AssistantChatRequest,
     AssistantContext,
@@ -24,10 +26,13 @@ from server import (
     WeeklyPlanProposal,
     _is_task_recommendation_request,
     _is_vague_near_future_date,
+    _find_task_time_conflict,
     _resolve_task_deadline_date,
     _resolve_task_start_time,
     apply_assistant_action,
     assistant_chat,
+    get_settings,
+    save_settings,
 )
 
 
@@ -37,12 +42,18 @@ def database_connection() -> Generator[sqlite3.Connection, None, None]:
         yield connection
 
 
-def make_request(message: str, tasks: list[ScheduleTask] | None = None) -> AssistantChatRequest:
+def make_request(
+    message: str,
+    tasks: list[ScheduleTask] | None = None,
+    events: list[RecurringEvent] | None = None,
+    planned_blocks: list[PlannedBlock] | None = None,
+) -> AssistantChatRequest:
     return AssistantChatRequest(
         messages=[AssistantChatMessage(role="user", content=message)],
+        external_sharing_consent=True,
         context=AssistantContext(
             tasks=tasks or [],
-            events=[],
+            events=events or [],
             settings=UserSettings(
                 timezone="UTC",
                 preferred_study_time="any",
@@ -50,12 +61,34 @@ def make_request(message: str, tasks: list[ScheduleTask] | None = None) -> Assis
                 preferred_workload="medium",
                 planning_notes="",
             ),
-            planned_blocks=[],
+            planned_blocks=planned_blocks or [],
         ),
     )
 
 
 class AssistantScheduleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_directory = tempfile.TemporaryDirectory()
+        self.database_path = Path(self.temp_directory.name) / "test.sqlite3"
+        self.database_patch = patch("server.DATABASE_PATH", self.database_path)
+        self.database_patch.start()
+        server.initialize_database()
+
+    def tearDown(self) -> None:
+        self.database_patch.stop()
+        self.temp_directory.cleanup()
+
+    def test_external_ai_request_requires_explicit_consent(self) -> None:
+        request = make_request("Расскажи о моих настройках.")
+        request.external_sharing_consent = False
+
+        with patch("server._gemini_chat_completion") as completion:
+            with self.assertRaises(HTTPException) as caught:
+                assistant_chat(request, {"id": 1})
+
+        self.assertEqual(caught.exception.status_code, 403)
+        completion.assert_not_called()
+
     def test_empty_schedule_returns_grounded_recommendation_without_calling_model(self) -> None:
         with (
             patch("server._get_user_schedule_tasks", return_value=[]),
@@ -169,6 +202,124 @@ class AssistantScheduleTests(unittest.TestCase):
         arguments = result["proposals"][0]["arguments"]
         self.assertEqual(arguments["deadline_date"], "2026-11-28")
         self.assertEqual(arguments["start_time"], "20:00")
+
+    def test_assistant_deletes_matching_recurring_event_without_calling_model(self) -> None:
+        event = RecurringEvent(
+            id=7,
+            title="Школа",
+            category="school",
+            weekdays=["Пн", "Вт", "Ср", "Чт"],
+            start="08:00",
+            end="13:00",
+        )
+        with (
+            patch("server.ZoneInfo", return_value=timezone.utc),
+            patch("server._get_user_schedule_tasks", return_value=[]),
+            patch("server._get_user_recurring_events", return_value=[event]),
+            patch("server._gemini_chat_completion") as completion,
+        ):
+            result = assistant_chat(
+                make_request("Удали все занятия школа с расписания"),
+                {"id": 1},
+            )
+
+        self.assertEqual(
+            result["proposals"],
+            [
+                {
+                    "id": result["proposals"][0]["id"],
+                    "action": "delete_recurring_event",
+                    "arguments": {"event_id": 7},
+                }
+            ],
+        )
+        self.assertIn("удаление постоянных событий", result["message"])
+        completion.assert_not_called()
+
+    def test_assistant_asks_to_move_task_when_time_is_occupied_by_task(self) -> None:
+        existing_task = ScheduleTask(
+            id=1,
+            title="Старое событие",
+            duration="30 мин",
+            deadline="Вс",
+            deadline_date=date(2026, 11, 29),
+            start_time="14:00",
+            done=False,
+        )
+        completion_result = {
+            "content": "Предлагаю добавить задачу.",
+            "tool_calls": [
+                {
+                    "function": {
+                        "name": "add_task",
+                        "arguments": json.dumps(
+                            {
+                                "title": "Новая задача",
+                                "duration": "30 минут",
+                                "deadline_date": "2026-11-29",
+                                "start_time": "14:00",
+                            },
+                            ensure_ascii=False,
+                        ),
+                    }
+                }
+            ],
+        }
+        with (
+            patch("server.ZoneInfo", return_value=timezone.utc),
+            patch("server._get_user_schedule_tasks", return_value=[existing_task]),
+            patch("server._gemini_chat_completion", return_value=completion_result),
+        ):
+            result = assistant_chat(
+                make_request("Добавь задачу «Новая задача» на 14:00", [existing_task]),
+                {"id": 1},
+            )
+
+        self.assertEqual(result["proposals"], [])
+        self.assertIn("задача «Старое событие»", result["message"])
+        self.assertIn("Перенеси задачу", result["message"])
+
+    def test_assistant_asks_to_move_task_when_time_is_occupied_by_event(self) -> None:
+        event = RecurringEvent(
+            id=1,
+            title="Совещание",
+            category="meeting",
+            weekdays=["Вс"],
+            start="14:00",
+            end="15:00",
+        )
+        completion_result = {
+            "content": "Предлагаю добавить задачу.",
+            "tool_calls": [
+                {
+                    "function": {
+                        "name": "add_task",
+                        "arguments": json.dumps(
+                            {
+                                "title": "Новая задача",
+                                "duration": "30 минут",
+                                "deadline_date": "2026-11-29",
+                                "start_time": "14:30",
+                            },
+                            ensure_ascii=False,
+                        ),
+                    }
+                }
+            ],
+        }
+        with (
+            patch("server.ZoneInfo", return_value=timezone.utc),
+            patch("server._get_user_schedule_tasks", return_value=[]),
+            patch("server._gemini_chat_completion", return_value=completion_result),
+        ):
+            result = assistant_chat(
+                make_request("Добавь задачу «Новая задача» на 14:30", events=[event]),
+                {"id": 1},
+            )
+
+        self.assertEqual(result["proposals"], [])
+        self.assertIn("событие «Совещание»", result["message"])
+        self.assertIn("Перенеси задачу", result["message"])
 
     def test_assistant_asks_for_exact_date_for_near_future_range(self) -> None:
         completion_result = {
@@ -324,6 +475,101 @@ class AssistantScheduleTests(unittest.TestCase):
         )
         self.assertEqual(validated_action["category"], "school")
 
+    def test_recurring_event_tool_supports_an_optional_end_date(self) -> None:
+        event_tool = next(
+            tool for tool in ASSISTANT_TOOLS
+            if tool["function"]["name"] == "add_recurring_event"
+        )["function"]["parameters"]["properties"]
+
+        self.assertEqual(event_tool["end_date"]["format"], "date")
+        validated_action = server._validate_assistant_action(
+            "add_recurring_event",
+            {
+                "title": "Тренировка",
+                "category": "training",
+                "weekdays": ["Пн", "Ср", "Пт"],
+                "start": "18:00",
+                "end": "19:00",
+                "end_date": "2026-12-31",
+            },
+        )
+        self.assertEqual(validated_action["end_date"], "2026-12-31")
+
+    def test_expired_recurring_event_does_not_conflict_with_a_later_task(self) -> None:
+        event = RecurringEvent(
+            id=1,
+            title="Тренировка",
+            category="training",
+            weekdays=["Пт"],
+            start="18:00",
+            end="19:00",
+            end_date=date(2026, 12, 31),
+        )
+        task = AssistantAddTask(
+            title="Новая задача",
+            duration="30 минут",
+            deadline_date=date(2027, 1, 1),
+            start_time="18:30",
+        )
+
+        self.assertIsNone(_find_task_time_conflict(task, [], [event], []))
+
+    def test_final_overnight_occurrence_conflicts_after_its_end_date(self) -> None:
+        event = RecurringEvent(
+            id=1,
+            title="Сон",
+            category="sleep",
+            weekdays=["Пн"],
+            start="22:30",
+            end="07:00",
+            end_date=date(2026, 12, 28),
+        )
+        task = AssistantAddTask(
+            title="Утренняя задача",
+            duration="30 минут",
+            deadline_date=date(2026, 12, 29),
+            start_time="01:00",
+        )
+
+        self.assertEqual(_find_task_time_conflict(task, [], [event], []), ("событие", "Сон"))
+
+    def test_task_conflict_checks_into_the_following_date(self) -> None:
+        task = AssistantAddTask(
+            title="Длинная задача",
+            duration="2 часа",
+            deadline_date=date(2026, 12, 28),
+            start_time="23:30",
+        )
+        next_day_task = ScheduleTask(
+            id=1,
+            title="Утренняя задача",
+            duration="30 минут",
+            deadline="Вт",
+            done=False,
+            deadline_date=date(2026, 12, 29),
+            start_time="00:30",
+        )
+
+        self.assertEqual(
+            _find_task_time_conflict(task, [next_day_task], [], []),
+            ("задача", "Утренняя задача"),
+        )
+
+    def test_recurring_event_edit_and_delete_tools_require_existing_event_id(self) -> None:
+        edit_tool = next(
+            tool for tool in ASSISTANT_TOOLS
+            if tool["function"]["name"] == "edit_recurring_event"
+        )["function"]["parameters"]
+        delete_tool = next(
+            tool for tool in ASSISTANT_TOOLS
+            if tool["function"]["name"] == "delete_recurring_event"
+        )["function"]["parameters"]
+
+        self.assertIn("event_id", edit_tool["required"])
+        self.assertIn("event_id", delete_tool["required"])
+        self.assertEqual(edit_tool["properties"]["event_id"]["minimum"], 1)
+        self.assertEqual(delete_tool["properties"]["event_id"]["minimum"], 1)
+
 
 class AssistantScheduleMutationTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -341,6 +587,54 @@ class AssistantScheduleMutationTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.database_patch.stop()
         self.temp_directory.cleanup()
+
+    def test_theme_setting_persists_and_planning_updates_keep_it(self) -> None:
+        with database_connection() as connection:
+            connection.execute("DROP TABLE user_settings")
+            connection.execute(
+                """
+                CREATE TABLE user_settings (
+                    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                    timezone TEXT NOT NULL,
+                    sleep_start TEXT NOT NULL,
+                    sleep_end TEXT NOT NULL,
+                    focus_block_minutes INTEGER NOT NULL,
+                    break_minutes INTEGER NOT NULL,
+                    preferred_workload TEXT NOT NULL,
+                    planning_notes TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+        server.initialize_database()
+
+        user = {"id": 1}
+        self.assertEqual(get_settings(user)["settings"]["theme"], "dark")
+
+        save_settings(
+            UserSettings(
+                timezone="UTC",
+                preferred_study_time="any",
+                schedule_flexibility="medium",
+                preferred_workload="medium",
+                planning_notes="",
+                theme="light",
+            ),
+            user,
+        )
+        self.assertEqual(get_settings(user)["settings"]["theme"], "light")
+
+        save_settings(
+            UserSettings(
+                timezone="UTC",
+                preferred_study_time="evening",
+                schedule_flexibility="high",
+                preferred_workload="low",
+                planning_notes="",
+            ),
+            user,
+        )
+        self.assertEqual(get_settings(user)["settings"]["theme"], "light")
 
     def test_delete_task_removes_it_instead_of_marking_it_done(self) -> None:
         tasks = [
@@ -367,6 +661,34 @@ class AssistantScheduleMutationTests(unittest.TestCase):
         self.assertEqual(result, {"saved": True, "task_id": 1})
         self.assertEqual([task["id"] for task in remaining], [2])
 
+    def test_add_recurring_event_persists_an_end_date(self) -> None:
+        result = apply_assistant_action(
+            AssistantActionRequest(
+                action="add_recurring_event",
+                arguments={
+                    "title": "Тренировка",
+                    "category": "training",
+                    "weekdays": ["Пн", "Ср", "Пт"],
+                    "start": "18:00",
+                    "end": "19:00",
+                    "end_date": "2026-12-31",
+                },
+            ),
+            {"id": 1},
+        )
+
+        with database_connection() as connection:
+            event = connection.execute(
+                """
+                SELECT title, category, weekdays_json, start_time, end_time, end_date
+                FROM recurring_events WHERE user_id = 1
+                """
+            ).fetchone()
+
+        self.assertEqual(result["event"]["end_date"], "2026-12-31")
+        self.assertEqual(event["title"], "Тренировка")
+        self.assertEqual(event["end_date"], "2026-12-31")
+
     def test_add_task_action_saves_exact_date_and_start_time(self) -> None:
         result = apply_assistant_action(
             AssistantActionRequest(
@@ -390,6 +712,72 @@ class AssistantScheduleMutationTests(unittest.TestCase):
         self.assertEqual(result["task"]["deadline_date"], "2026-11-29")
         self.assertEqual(result["task"]["start_time"], "14:00")
         self.assertEqual(tasks[0]["start_time"], "14:00")
+
+    def test_add_task_action_rejects_occupied_time(self) -> None:
+        tasks = [
+            {
+                "id": 1,
+                "title": "Старая задача",
+                "duration": "30 мин",
+                "deadline": "Вс",
+                "deadline_date": "2026-11-29",
+                "start_time": "14:00",
+                "done": False,
+            }
+        ]
+        with database_connection() as connection:
+            connection.execute(
+                "INSERT INTO user_schedule (user_id, tasks_json, updated_at) VALUES (?, ?, ?)",
+                (1, json.dumps(tasks, ensure_ascii=False), 0),
+            )
+
+        with self.assertRaises(server.HTTPException) as error:
+            apply_assistant_action(
+                AssistantActionRequest(
+                    action="add_task",
+                    arguments={
+                        "title": "Новая задача",
+                        "duration": "30 минут",
+                        "deadline_date": "2026-11-29",
+                        "start_time": "14:15",
+                    },
+                ),
+                {"id": 1},
+            )
+
+        self.assertEqual(error.exception.status_code, 409)
+        self.assertIn("задача «Старая задача»", error.exception.detail)
+
+    def test_schedule_save_rejects_overlapping_tasks_across_dates(self) -> None:
+        with self.assertRaises(server.HTTPException) as error:
+            server.save_schedule(
+                server.ScheduleUpdate(
+                    tasks=[
+                        ScheduleTask(
+                            id=1,
+                            title="Длинная задача",
+                            duration="2 часа",
+                            deadline="Пн",
+                            deadline_date=date(2026, 12, 28),
+                            start_time="23:30",
+                            done=False,
+                        ),
+                        ScheduleTask(
+                            id=2,
+                            title="Утренняя задача",
+                            duration="30 минут",
+                            deadline="Вт",
+                            deadline_date=date(2026, 12, 29),
+                            start_time="00:30",
+                            done=False,
+                        ),
+                    ]
+                ),
+                {"id": 1},
+            )
+
+        self.assertEqual(error.exception.status_code, 409)
+        self.assertIn("Длинная задача", error.exception.detail)
 
     def test_empty_weekly_plan_clears_all_planned_blocks(self) -> None:
         with database_connection() as connection:
@@ -439,6 +827,39 @@ class AssistantScheduleMutationTests(unittest.TestCase):
         self.assertEqual(blocks[0]["date"], block_date.isoformat())
         self.assertNotIn("day", blocks[0])
 
+    def test_direct_weekly_plan_save_rejects_cross_midnight_event_conflict(self) -> None:
+        block_date = date.today() + timedelta(days=1)
+        event_date = block_date - timedelta(days=1)
+        with database_connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO recurring_events (
+                    user_id, event_id, title, category, weekdays_json, start_time, end_time, end_date
+                ) VALUES (1, 1, 'Сон', 'sleep', ?, '22:30', '07:00', ?)
+                """,
+                (
+                    json.dumps([server.WEEKDAYS[event_date.weekday()]]),
+                    event_date.isoformat(),
+                ),
+            )
+
+        with self.assertRaises(server.HTTPException) as error:
+            server.save_planned_blocks(
+                WeeklyPlanProposal(
+                    blocks=[
+                        PlannedBlock(
+                            title="Утренняя задача",
+                            date=block_date,
+                            start="00:30",
+                            end="01:30",
+                        )
+                    ]
+                ),
+                {"id": 1},
+            )
+
+        self.assertEqual(error.exception.status_code, 409)
+
     def test_delete_planned_block_removes_only_the_selected_block(self) -> None:
         with database_connection() as connection:
             connection.executemany(
@@ -461,6 +882,92 @@ class AssistantScheduleMutationTests(unittest.TestCase):
         self.assertEqual(result, {"saved": True, "block_id": 1})
         self.assertEqual([row["block_id"] for row in remaining], [2])
 
+    def test_edit_recurring_event_updates_only_the_selected_event(self) -> None:
+        with database_connection() as connection:
+            connection.executemany(
+                """
+                INSERT INTO recurring_events (
+                    user_id, event_id, title, category, weekdays_json, start_time, end_time, end_date
+                ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        1,
+                        "Изменить",
+                        "meeting",
+                        json.dumps(["Пн"]),
+                        "10:00",
+                        "11:00",
+                        "2026-12-31",
+                    ),
+                    (
+                        2,
+                        "Оставить",
+                        "meeting",
+                        json.dumps(["Вт"]),
+                        "12:00",
+                        "13:00",
+                        None,
+                    ),
+                ],
+            )
+
+        result = apply_assistant_action(
+            AssistantActionRequest(
+                action="edit_recurring_event",
+                arguments={
+                    "event_id": 1,
+                    "title": "Новое название",
+                    "category": "training",
+                    "weekdays": ["Ср", "Чт"],
+                    "start": "14:00",
+                    "end": "15:30",
+                    "end_date": "2026-12-31",
+                },
+            ),
+            {"id": 1},
+        )
+
+        with database_connection() as connection:
+            events = connection.execute(
+                """
+                SELECT event_id, title, category, weekdays_json, start_time, end_time, end_date
+                FROM recurring_events WHERE user_id = 1 ORDER BY event_id
+                """
+            ).fetchall()
+        self.assertEqual(result["event"]["id"], 1)
+        self.assertEqual(result["event"]["title"], "Новое название")
+        self.assertEqual(events[0]["category"], "training")
+        self.assertEqual(json.loads(events[0]["weekdays_json"]), ["Ср", "Чт"])
+        self.assertEqual(events[0]["end_date"], "2026-12-31")
+        self.assertEqual(events[1]["title"], "Оставить")
+
+    def test_delete_recurring_event_removes_only_the_selected_event(self) -> None:
+        with database_connection() as connection:
+            connection.executemany(
+                """
+                INSERT INTO recurring_events (
+                    user_id, event_id, title, category, weekdays_json, start_time, end_time
+                ) VALUES (1, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (1, "Удалить", "meeting", json.dumps(["Пн"]), "10:00", "11:00"),
+                    (2, "Оставить", "meeting", json.dumps(["Вт"]), "12:00", "13:00"),
+                ],
+            )
+
+        result = apply_assistant_action(
+            AssistantActionRequest(action="delete_recurring_event", arguments={"event_id": 1}),
+            {"id": 1},
+        )
+
+        with database_connection() as connection:
+            remaining = connection.execute(
+                "SELECT event_id FROM recurring_events WHERE user_id = 1"
+            ).fetchall()
+        self.assertEqual(result, {"saved": True, "event_id": 1})
+        self.assertEqual([row["event_id"] for row in remaining], [2])
+
     def test_schedule_completion_persists_and_event_changes_reset_it(self) -> None:
         self.assertEqual(server.get_schedule_completion({"id": 1}), {"completed": False})
 
@@ -476,6 +983,35 @@ class AssistantScheduleMutationTests(unittest.TestCase):
 
 
 class PlannedBlockMigrationTests(unittest.TestCase):
+    def test_recurring_event_end_date_column_is_migrated(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database_path = Path(temporary_directory) / "legacy.sqlite3"
+            with closing(sqlite3.connect(database_path)) as connection, connection:
+                connection.execute(
+                    """
+                    CREATE TABLE recurring_events (
+                        user_id INTEGER NOT NULL,
+                        event_id INTEGER NOT NULL,
+                        title TEXT NOT NULL,
+                        category TEXT NOT NULL,
+                        weekdays_json TEXT NOT NULL,
+                        start_time TEXT NOT NULL,
+                        end_time TEXT NOT NULL,
+                        PRIMARY KEY (user_id, event_id)
+                    )
+                    """
+                )
+
+            with patch("server.DATABASE_PATH", database_path):
+                server.initialize_database()
+                with database_connection() as connection:
+                    columns = {
+                        row["name"]
+                        for row in connection.execute("PRAGMA table_info(recurring_events)").fetchall()
+                    }
+
+            self.assertIn("end_date", columns)
+
     def test_legacy_weekday_plan_is_migrated_to_one_upcoming_date(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             database_path = Path(temporary_directory) / "legacy.sqlite3"

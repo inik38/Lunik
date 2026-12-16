@@ -33,7 +33,8 @@ DATABASE_PATH = (
 SESSION_COOKIE = "lunik_session"
 SESSION_LIFETIME_SECONDS = 14 * 24 * 60 * 60
 PASSWORD_HASH_ROUNDS = 600_000
-COOKIE_SECURE = os.getenv("LUNIK_AUTH_COOKIE_SECURE", "").lower() in {"1", "true", "yes"}
+COOKIE_SECURE_SETTING = os.getenv("LUNIK_AUTH_COOKIE_SECURE", "").strip().lower()
+COOKIE_SECURE = COOKIE_SECURE_SETTING not in {"0", "false", "no", "off"}
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("OPENROUTER_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv(
@@ -50,7 +51,7 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="Lunik authentication API", lifespan=lifespan)
+app = FastAPI(title="Smart Time authentication API", lifespan=lifespan)
 FRONTEND_DIST = BASE_DIR.parent / "frontend" / "dist"
 
 
@@ -112,6 +113,7 @@ class UserSettings(BaseModel):
     schedule_flexibility: Literal["low", "medium", "high"]
     preferred_workload: Literal["low", "medium", "high"]
     planning_notes: str = Field(max_length=1000)
+    theme: Literal["dark", "light"] = "dark"
 
     @field_validator("timezone")
     @classmethod
@@ -162,6 +164,7 @@ class RecurringEvent(BaseModel):
     weekdays: list[Literal["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]] = Field(min_length=1, max_length=7)
     start: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
     end: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    end_date: date | None = None
 
     @field_validator("title")
     @classmethod
@@ -243,6 +246,7 @@ class AssistantContext(BaseModel):
 class AssistantChatRequest(BaseModel):
     messages: list[AssistantChatMessage] = Field(min_length=1, max_length=20)
     context: AssistantContext
+    external_sharing_consent: bool = False
 
 
 class AssistantActionRequest(BaseModel):
@@ -251,6 +255,8 @@ class AssistantActionRequest(BaseModel):
         "mark_task_done",
         "delete_task",
         "add_recurring_event",
+        "edit_recurring_event",
+        "delete_recurring_event",
         "delete_planned_block",
         "edit_settings",
         "set_weekly_plan",
@@ -279,10 +285,25 @@ class AssistantDeletePlannedBlock(BaseModel):
 
 class AssistantCreateEvent(BaseModel):
     title: str = Field(min_length=1, max_length=120)
-    category: Literal["school", "lesson", "training", "meeting", "other"]
+    category: Literal["sleep", "wake", "school", "lesson", "training", "meeting", "work", "travel", "other"]
     weekdays: list[Literal["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]] = Field(min_length=1, max_length=7)
     start: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
     end: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    end_date: date | None = None
+
+
+class AssistantEditEvent(BaseModel):
+    event_id: int = Field(gt=0)
+    title: str = Field(min_length=1, max_length=120)
+    category: Literal["sleep", "wake", "school", "lesson", "training", "meeting", "work", "travel", "other"]
+    weekdays: list[Literal["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]] = Field(min_length=1, max_length=7)
+    start: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    end: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    end_date: date | None = None
+
+
+class AssistantDeleteEvent(BaseModel):
+    event_id: int = Field(gt=0)
 
 
 ASSISTANT_ACTION_MODELS = {
@@ -290,6 +311,8 @@ ASSISTANT_ACTION_MODELS = {
     "mark_task_done": AssistantMarkTaskDone,
     "delete_task": AssistantDeleteTask,
     "add_recurring_event": AssistantCreateEvent,
+    "edit_recurring_event": AssistantEditEvent,
+    "delete_recurring_event": AssistantDeleteEvent,
     "delete_planned_block": AssistantDeletePlannedBlock,
     "edit_settings": UserSettings,
     "set_weekly_plan": WeeklyPlanProposal,
@@ -361,8 +384,51 @@ ASSISTANT_TOOLS = [
                     "weekdays": {"type": "array", "items": {"type": "string", "enum": ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]}, "minItems": 1, "uniqueItems": True},
                     "start": {"type": "string", "pattern": "^(?:[01]\\d|2[0-3]):[0-5]\\d$"},
                     "end": {"type": "string", "pattern": "^(?:[01]\\d|2[0-3]):[0-5]\\d$"},
+                    "end_date": {
+                        "type": "string",
+                        "format": "date",
+                        "description": "Необязательная дата окончания повторений включительно.",
+                    },
                 },
                 "required": ["title", "category", "weekdays", "start", "end"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit_recurring_event",
+            "description": "Предложить изменить существующее повторяющееся событие. Используй event_id из context.events.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "event_id": {"type": "integer", "minimum": 1},
+                    "title": {"type": "string", "maxLength": 120},
+                    "category": {"type": "string", "enum": ["sleep", "wake", "school", "lesson", "training", "meeting", "work", "travel", "other"]},
+                    "weekdays": {"type": "array", "items": {"type": "string", "enum": ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]}, "minItems": 1, "uniqueItems": True},
+                    "start": {"type": "string", "pattern": "^(?:[01]\\d|2[0-3]):[0-5]\\d$"},
+                    "end": {"type": "string", "pattern": "^(?:[01]\\d|2[0-3]):[0-5]\\d$"},
+                    "end_date": {
+                        "type": "string",
+                        "format": "date",
+                        "description": "Необязательная дата окончания повторений включительно.",
+                    },
+                },
+                "required": ["event_id", "title", "category", "weekdays", "start", "end"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_recurring_event",
+            "description": "Предложить удалить существующее повторяющееся событие. Используй event_id из context.events.",
+            "parameters": {
+                "type": "object",
+                "properties": {"event_id": {"type": "integer", "minimum": 1}},
+                "required": ["event_id"],
                 "additionalProperties": False,
             },
         },
@@ -475,6 +541,7 @@ def initialize_database() -> None:
                 break_minutes INTEGER NOT NULL,
                 preferred_workload TEXT NOT NULL,
                 planning_notes TEXT NOT NULL,
+                theme TEXT NOT NULL DEFAULT 'dark',
                 updated_at REAL NOT NULL
             );
             CREATE TABLE IF NOT EXISTS recurring_events (
@@ -485,6 +552,7 @@ def initialize_database() -> None:
                 weekdays_json TEXT NOT NULL,
                 start_time TEXT NOT NULL,
                 end_time TEXT NOT NULL,
+                end_date TEXT,
                 PRIMARY KEY (user_id, event_id)
             );
             CREATE TABLE IF NOT EXISTS planned_blocks (
@@ -541,6 +609,7 @@ def initialize_database() -> None:
         for statement in (
             "ALTER TABLE user_settings ADD COLUMN preferred_study_time TEXT NOT NULL DEFAULT 'any'",
             "ALTER TABLE user_settings ADD COLUMN schedule_flexibility TEXT NOT NULL DEFAULT 'medium'",
+            "ALTER TABLE user_settings ADD COLUMN theme TEXT NOT NULL DEFAULT 'dark'",
         ):
             column = statement.split(" ADD COLUMN ", 1)[1].split(" ", 1)[0]
             if column not in settings_columns:
@@ -550,6 +619,11 @@ def initialize_database() -> None:
         }
         if "block_date" not in planned_block_columns:
             connection.execute("ALTER TABLE planned_blocks ADD COLUMN block_date TEXT")
+        recurring_event_columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(recurring_events)").fetchall()
+        }
+        if "end_date" not in recurring_event_columns:
+            connection.execute("ALTER TABLE recurring_events ADD COLUMN end_date TEXT")
         today = date.today()
         legacy_blocks = connection.execute(
             "SELECT user_id, block_id, day FROM planned_blocks WHERE block_date IS NULL"
@@ -690,7 +764,7 @@ def get_settings(user: Annotated[sqlite3.Row, Depends(current_user)]) -> dict[st
         settings = connection.execute(
             """
             SELECT timezone, preferred_study_time,
-                   schedule_flexibility, preferred_workload, planning_notes
+                   schedule_flexibility, preferred_workload, planning_notes, theme
             FROM user_settings WHERE user_id = ?
             """,
             (user["id"],),
@@ -704,6 +778,7 @@ def get_settings(user: Annotated[sqlite3.Row, Depends(current_user)]) -> dict[st
                 "schedule_flexibility": "medium",
                 "preferred_workload": "medium",
                 "planning_notes": "",
+                "theme": "dark",
             },
             "initialized": False,
         }
@@ -717,19 +792,29 @@ def save_settings(
 ) -> dict[str, object]:
     updated_at = time.time()
     with connect_db() as connection:
+        theme = settings.theme
+        if "theme" not in settings.model_fields_set:
+            existing_settings = connection.execute(
+                "SELECT theme FROM user_settings WHERE user_id = ?",
+                (user["id"],),
+            ).fetchone()
+            if existing_settings is not None:
+                theme = existing_settings["theme"]
+
         connection.execute(
             """
             INSERT INTO user_settings (
                 user_id, timezone, sleep_start, sleep_end, focus_block_minutes,
                 break_minutes, preferred_workload, planning_notes,
-                preferred_study_time, schedule_flexibility, updated_at
-            ) VALUES (?, ?, '22:30', '07:00', 45, 10, ?, ?, ?, ?, ?)
+                preferred_study_time, schedule_flexibility, theme, updated_at
+            ) VALUES (?, ?, '22:30', '07:00', 45, 10, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 timezone = excluded.timezone,
                 preferred_workload = excluded.preferred_workload,
                 planning_notes = excluded.planning_notes,
                 preferred_study_time = excluded.preferred_study_time,
                 schedule_flexibility = excluded.schedule_flexibility,
+                theme = excluded.theme,
                 updated_at = excluded.updated_at
             """,
             (
@@ -739,6 +824,7 @@ def save_settings(
                 settings.planning_notes,
                 settings.preferred_study_time,
                 settings.schedule_flexibility,
+                theme,
                 updated_at,
             ),
         )
@@ -882,7 +968,7 @@ def get_recurring_events(user: Annotated[sqlite3.Row, Depends(current_user)]) ->
     with connect_db() as connection:
         rows = connection.execute(
             """
-            SELECT event_id AS id, title, category, weekdays_json, start_time, end_time
+            SELECT event_id AS id, title, category, weekdays_json, start_time, end_time, end_date
             FROM recurring_events WHERE user_id = ? ORDER BY start_time, event_id
             """,
             (user["id"],),
@@ -895,6 +981,7 @@ def get_recurring_events(user: Annotated[sqlite3.Row, Depends(current_user)]) ->
             "weekdays": json.loads(row["weekdays_json"]),
             "start": row["start_time"],
             "end": row["end_time"],
+            "end_date": row["end_date"],
         }
         for row in rows
     ]
@@ -936,8 +1023,8 @@ def save_recurring_events(
         connection.executemany(
             """
             INSERT INTO recurring_events (
-                user_id, event_id, title, category, weekdays_json, start_time, end_time
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                user_id, event_id, title, category, weekdays_json, start_time, end_time, end_date
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
@@ -948,6 +1035,7 @@ def save_recurring_events(
                     json.dumps(event.weekdays, ensure_ascii=False),
                     event.start,
                     event.end,
+                    event.end_date.isoformat() if event.end_date else None,
                 )
                 for event in update.events
             ],
@@ -962,6 +1050,21 @@ def _validate_assistant_action(action: str, arguments: dict[str, object]) -> dic
         if action == "add_recurring_event":
             validated = RecurringEvent(id=1, **validated.model_dump())
             return validated.model_dump(mode="json", exclude={"id"})
+        if action == "edit_recurring_event":
+            edit_input = AssistantEditEvent.model_validate(arguments)
+            event = RecurringEvent(
+                id=edit_input.event_id,
+                title=edit_input.title,
+                category=edit_input.category,
+                weekdays=edit_input.weekdays,
+                start=edit_input.start,
+                end=edit_input.end,
+                end_date=edit_input.end_date,
+            )
+            return {
+                "event_id": edit_input.event_id,
+                **event.model_dump(mode="json", exclude={"id"}),
+            }
         return validated.model_dump(mode="json")
     except (ValueError, TypeError) as error:
         raise HTTPException(
@@ -1048,6 +1151,170 @@ def _get_user_schedule_tasks(user_id: int) -> list[ScheduleTask]:
     if row is None:
         return []
     return [ScheduleTask.model_validate(task) for task in json.loads(row["tasks_json"])]
+
+
+def _get_user_recurring_events(user_id: int) -> list[RecurringEvent]:
+    with connect_db() as connection:
+        rows = connection.execute(
+            """
+            SELECT event_id AS id, title, category, weekdays_json,
+                   start_time AS start, end_time AS end, end_date
+            FROM recurring_events WHERE user_id = ? ORDER BY start_time, event_id
+            """,
+            (user_id,),
+        ).fetchall()
+    return [
+        RecurringEvent(
+            id=row["id"],
+            title=row["title"],
+            category=row["category"],
+            weekdays=json.loads(row["weekdays_json"]),
+            start=row["start"],
+            end=row["end"],
+            end_date=date.fromisoformat(row["end_date"]) if row["end_date"] else None,
+        )
+        for row in rows
+    ]
+
+
+def _is_recurring_event_delete_request(message: str) -> bool:
+    text = message.casefold()
+    return bool(
+        re.search(r"\b(?:удал|убер|remove|delete)", text)
+        and re.search(
+            r"\b(?:событ|занят|школ|урок|трениров|встреч|сон|подъём|подъем|работ|путеш)",
+            text,
+        )
+    )
+
+
+def _matching_recurring_events(
+    message: str,
+    events: list[RecurringEvent],
+) -> list[RecurringEvent]:
+    text = message.casefold()
+    if re.search(r"\b(?:все|всё|all)\b", text) and re.search(
+        r"\b(?:событ|занят)",
+        text,
+    ):
+        if not re.search(r"\b(?:школ|урок|трениров|встреч|сон|подъём|подъем|работ|путеш)", text):
+            return events
+
+    matches = [
+        event
+        for event in events
+        if event.title.casefold() in text
+        or (
+            event.category == "school"
+            and re.search(r"\bшкол", text)
+        )
+        or (
+            event.category == "lesson"
+            and re.search(r"\bурок", text)
+        )
+        or (
+            event.category == "training"
+            and re.search(r"\bтрениров", text)
+        )
+        or (
+            event.category == "meeting"
+            and re.search(r"\bвстреч", text)
+        )
+        or (
+            event.category == "sleep"
+            and re.search(r"\bсон\b", text)
+        )
+        or (
+            event.category == "wake"
+            and re.search(r"\b(?:подъём|подъем)", text)
+        )
+    ]
+    return matches
+
+
+def _parse_duration_minutes(duration: str) -> int | None:
+    text = duration.casefold()
+    matches = re.findall(
+        r"(\d+(?:[.,]\d+)?)\s*(час(?:а|ов)?|ч|мин(?:ут(?:а|ы)?)?)\b",
+        text,
+    )
+    if matches:
+        total = 0.0
+        for amount, unit in matches:
+            value = float(amount.replace(",", "."))
+            total += value * 60 if unit.startswith(("час", "ч")) else value
+        return int(total) if total.is_integer() else None
+
+    bare_minutes = re.fullmatch(r"\s*(\d+)\s*", text)
+    return int(bare_minutes.group(1)) if bare_minutes else None
+
+
+def _time_to_minutes(value: str) -> int:
+    hours, minutes = (int(part) for part in value.split(":"))
+    return hours * 60 + minutes
+
+
+def _task_interval(task: ScheduleTask | AssistantAddTask) -> tuple[int, int] | None:
+    if task.start_time is None:
+        return None
+    duration = _parse_duration_minutes(task.duration)
+    if duration is None:
+        return None
+    start = _time_to_minutes(task.start_time)
+    return start, start + duration
+
+
+def _find_task_time_conflict(
+    task: AssistantAddTask,
+    tasks: list[ScheduleTask],
+    events: list[RecurringEvent],
+    planned_blocks: list[PlannedBlock],
+) -> tuple[str, str] | None:
+    task_interval = _task_interval(task)
+    if task_interval is None:
+        return None
+
+    for existing_task in tasks:
+        if existing_task.done or existing_task.deadline_date is None or existing_task.start_time is None:
+            continue
+        existing_interval = _task_interval(existing_task)
+        if existing_interval is None:
+            continue
+        day_offset = (existing_task.deadline_date - task.deadline_date).days * 24 * 60
+        existing_start = day_offset + existing_interval[0]
+        existing_end = day_offset + existing_interval[1]
+        if task_interval[0] < existing_end and existing_start < task_interval[1]:
+            return "задача", existing_task.title
+
+    for event in events:
+        event_start = _time_to_minutes(event.start)
+        event_end = _time_to_minutes(event.end)
+        for day_offset in (-1, 0, 1):
+            event_date = task.deadline_date + timedelta(days=day_offset)
+            event_weekday = WEEKDAYS[event_date.weekday()]
+            if (
+                event_weekday not in event.weekdays
+                or (event.end_date is not None and event_date > event.end_date)
+            ):
+                continue
+            start = day_offset * 24 * 60 + event_start
+            end = day_offset * 24 * 60 + (
+                event_end if event_end > event_start else 24 * 60 + event_end
+            )
+            if task_interval[0] < end and start < task_interval[1]:
+                return "событие", event.title
+
+    for block in planned_blocks:
+        day_offset = (block.date - task.deadline_date).days * 24 * 60
+        block_start = _time_to_minutes(block.start)
+        block_end = _time_to_minutes(block.end)
+        if (
+            task_interval[0] < day_offset + block_end
+            and day_offset + block_start < task_interval[1]
+        ):
+            return "плановый блок", block.title
+
+    return None
 
 
 def _is_task_recommendation_request(message: str) -> bool:
@@ -1250,20 +1517,65 @@ def assistant_chat(
     user: Annotated[sqlite3.Row, Depends(current_user)],
 ) -> dict[str, object]:
     tasks = _get_user_schedule_tasks(user["id"])
+    events = _get_user_recurring_events(user["id"])
     user_timezone = ZoneInfo(request.context.settings.timezone)
     now = datetime.now(user_timezone)
     today = now.date()
     if request.messages[-1].role == "user" and _is_task_recommendation_request(request.messages[-1].content):
         return {"message": _recommend_task(tasks), "proposals": [], "model": "local"}
+    last_user_message = next(
+        (message.content for message in reversed(request.messages) if message.role == "user"),
+        "",
+    )
+    if _is_recurring_event_delete_request(last_user_message):
+        matching_events = _matching_recurring_events(last_user_message, events)
+        if not matching_events:
+            event_names = ", ".join(f"«{event.title}»" for event in events)
+            message = (
+                "Не нашёл подходящее постоянное событие. "
+                f"Доступные события: {event_names}." if event_names
+                else "Постоянных событий пока нет."
+            )
+            return {"message": message, "proposals": [], "model": "local"}
+        if len(matching_events) > 1 and not re.search(r"\b(?:все|всё|all)\b", last_user_message.casefold()):
+            names = ", ".join(f"«{event.title}»" for event in matching_events)
+            return {
+                "message": f"Нашёл несколько подходящих событий: {names}. Уточни, какое удалить.",
+                "proposals": [],
+                "model": "local",
+            }
+        proposals = [
+            {
+                "id": uuid.uuid4().hex,
+                "action": "delete_recurring_event",
+                "arguments": {"event_id": event.id},
+            }
+            for event in matching_events
+        ]
+        return {
+            "message": "Подготовил удаление постоянных событий. Проверь предложения и подтверди.",
+            "proposals": proposals,
+            "model": "local",
+        }
+
+    if not request.external_sharing_consent:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Перед отправкой в внешний AI-сервис требуется согласие "
+                "на передачу данных расписания."
+            ),
+        )
 
     context_data = request.context.model_dump(mode="json")
     context_data["tasks"] = [task.model_dump(mode="json") for task in tasks]
+    context_data["events"] = [event.model_dump(mode="json") for event in events]
     context = json.dumps(context_data, ensure_ascii=False)
     messages: list[dict[str, object]] = [
         {
             "role": "system",
             "content": (
-                "Ты — русскоязычный помощник-планировщик Lunik. Отвечай кратко и доброжелательно, "
+                "Ты — русскоязычный помощник-планировщик Smart Time. Отвечай кратко и доброжелательно, "
                 f"Сегодня у пользователя {today.isoformat()} ({WEEKDAY_NAMES[today.weekday()]}), "
                 f"часовой пояс {request.context.settings.timezone}. "
                 "используй данные расписания и настроек пользователя ниже как единственный источник "
@@ -1282,6 +1594,9 @@ def assistant_chat(
                 "YYYY-MM-DD: вычисляй его из текущей даты для слов «сегодня», «завтра», «послезавтра», "
                 "даты с числом и месяца, а также короткого ответа на предыдущий вопрос о дате. Если дата "
                 "уже понятна, не переспрашивай день недели. Не выдумывай факты и временные интервалы. "
+                "Если пользователь просит повторяющееся событие «до нового года», передавай end_date "
+                "как 31 декабря текущего года включительно. Если указана другая дата окончания, вычисли "
+                "её в формате YYYY-MM-DD. Без указания срока end_date не передавай. "
                 "Фразу «в ближайший час» трактуй как текущий часовой интервал: задача начинается в HH:00 "
                 "текущего часа и относится к сегодняшней дате. Если пользователь говорит «в ближайшие дни» "
                 "или указывает другой диапазон без конкретного дня, уточни точную дату и не предлагай задачу. "
@@ -1293,8 +1608,10 @@ def assistant_chat(
                 "Для неоднозначного времени уточни, имеется ли в виду утро или день/вечер. "
                 "Добавляй разумные перерывы и учитывай длительности, дедлайны и нагрузку. set_weekly_plan заменяет весь ранее созданный "
                 "план блоков, но не постоянные события. При просьбе удалить задачу или блок используй "
-                "соответствующее действие delete_task или delete_planned_block; не заменяй удаление "
-                "отметкой о выполнении. Для удаления используй id существующей записи из контекста. "
+                "соответствующее действие delete_task или delete_planned_block. Для изменения или удаления "
+                "повторяющегося события используй edit_recurring_event или delete_recurring_event с event_id "
+                "существующего события из context.events. Не заменяй удаление отметкой о выполнении. "
+                "Для удаления используй id существующей записи из контекста. "
                 "Если подходящая запись не найдена или неоднозначна, уточни у пользователя. "
                 "Данные пользователя: "
                 f"{context}"
@@ -1344,14 +1661,36 @@ def assistant_chat(
             resolved_start_time = _resolve_task_start_time(request.messages, now)
             if resolved_start_time is not None and resolved_deadline == today:
                 arguments["start_time"] = resolved_start_time
+        validated_arguments = _validate_assistant_action(action, arguments)
+        if action == "add_task":
+            task_input = AssistantAddTask.model_validate(validated_arguments)
+            conflict = _find_task_time_conflict(
+                task_input,
+                tasks,
+                request.context.events,
+                request.context.planned_blocks,
+            )
+            if conflict is not None:
+                conflict_type, conflict_title = conflict
+                return {
+                    "message": (
+                        f"На {task_input.start_time} {task_input.deadline_date.strftime('%d.%m.%Y')} "
+                        f"уже стоит {conflict_type} «{conflict_title}». "
+                        "Перенеси задачу на другое время."
+                    ),
+                    "proposals": [],
+                    "model": "local",
+                }
         proposals.append(
             {
                 "id": uuid.uuid4().hex,
                 "action": action,
-                "arguments": _validate_assistant_action(action, arguments),
+                "arguments": validated_arguments,
             }
         )
 
+    if proposals:
+        content = "Подготовил предложение. Проверь его и подтверди, если всё верно."
     if not isinstance(content, str) or not content.strip():
         content = "Подготовил предложение. Проверь его и подтверди, если всё верно." if proposals else ""
     if not content and not proposals:
@@ -1369,7 +1708,7 @@ def _check_planned_block_conflicts(
 ) -> None:
     events = connection.execute(
         """
-        SELECT title, weekdays_json, start_time, end_time
+        SELECT title, weekdays_json, start_time, end_time, end_date
         FROM recurring_events WHERE user_id = ?
         """,
         (user_id,),
@@ -1380,11 +1719,33 @@ def _check_planned_block_conflicts(
         block_date = block.date.isoformat()
         if block_date not in busy_by_date:
             weekday = WEEKDAYS[block.date.weekday()]
-            busy_by_date[block_date] = [
-                (event["start_time"], event["end_time"], event["title"])
-                for event in events
-                if weekday in json.loads(event["weekdays_json"])
-            ]
+            previous_weekday = WEEKDAYS[(block.date.weekday() - 1) % 7]
+            previous_date = block.date - timedelta(days=1)
+            intervals: list[tuple[str, str, str]] = []
+            for event in events:
+                event_weekdays = json.loads(event["weekdays_json"])
+                event_start = event["start_time"]
+                event_end = event["end_time"]
+                if weekday in event_weekdays and (
+                    event["end_date"] is None or block_date <= event["end_date"]
+                ):
+                    intervals.append(
+                        (
+                            event_start,
+                            event_end if event_end > event_start else "24:00",
+                            event["title"],
+                        )
+                    )
+                if (
+                    event_end < event_start
+                    and previous_weekday in event_weekdays
+                    and (
+                        event["end_date"] is None
+                        or previous_date.isoformat() <= event["end_date"]
+                    )
+                ):
+                    intervals.append(("00:00", event_end, event["title"]))
+            busy_by_date[block_date] = intervals
         intervals = busy_by_date[block_date]
         if any(block.start < end and start < block.end for start, end, _ in intervals):
             raise HTTPException(
@@ -1413,6 +1774,7 @@ def save_planned_blocks(
     user: Annotated[sqlite3.Row, Depends(current_user)],
 ) -> dict[str, object]:
     with connect_db() as connection:
+        _check_planned_block_conflicts(connection, user["id"], proposal.blocks)
         connection.execute("DELETE FROM planned_blocks WHERE user_id = ?", (user["id"],))
         connection.executemany(
             """
@@ -1471,6 +1833,55 @@ def apply_assistant_action(
             tasks = json.loads(row["tasks_json"]) if row else []
             if len(tasks) >= 200:
                 raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Достигнут лимит в 200 задач")
+            schedule_tasks = [ScheduleTask.model_validate(item) for item in tasks]
+            event_rows = connection.execute(
+                """
+                SELECT event_id AS id, title, category, weekdays_json,
+                       start_time AS start, end_time AS end, end_date
+                FROM recurring_events WHERE user_id = ?
+                """,
+                (user["id"],),
+            ).fetchall()
+            events = [
+                RecurringEvent(
+                    id=row["id"],
+                    title=row["title"],
+                    category=row["category"],
+                    weekdays=json.loads(row["weekdays_json"]),
+                    start=row["start"],
+                    end=row["end"],
+                    end_date=date.fromisoformat(row["end_date"]) if row["end_date"] else None,
+                )
+                for row in event_rows
+            ]
+            block_rows = connection.execute(
+                """
+                SELECT block_id AS id, title, block_date AS date, start_time AS start, end_time AS end
+                FROM planned_blocks WHERE user_id = ?
+                """,
+                (user["id"],),
+            ).fetchall()
+            planned_blocks = [
+                PlannedBlock(
+                    id=row["id"],
+                    title=row["title"],
+                    date=date.fromisoformat(row["date"]),
+                    start=row["start"],
+                    end=row["end"],
+                )
+                for row in block_rows
+            ]
+            conflict = _find_task_time_conflict(task_input, schedule_tasks, events, planned_blocks)
+            if conflict is not None:
+                conflict_type, conflict_title = conflict
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"На {task_input.start_time} {task_input.deadline_date.strftime('%d.%m.%Y')} "
+                        f"уже стоит {conflict_type} «{conflict_title}». "
+                        "Перенеси задачу на другое время."
+                    ),
+                )
             task = ScheduleTask(
                 id=max((item["id"] for item in tasks), default=0) + 1,
                 title=task_input.title,
@@ -1539,8 +1950,8 @@ def apply_assistant_action(
             connection.execute(
                 """
                 INSERT INTO recurring_events (
-                    user_id, event_id, title, category, weekdays_json, start_time, end_time
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    user_id, event_id, title, category, weekdays_json, start_time, end_time, end_date
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     user["id"],
@@ -1550,10 +1961,57 @@ def apply_assistant_action(
                     json.dumps(event.weekdays, ensure_ascii=False),
                     event.start,
                     event.end,
+                    event.end_date.isoformat() if event.end_date else None,
                 ),
             )
             connection.execute("UPDATE users SET schedule_completed = 0 WHERE id = ?", (user["id"],))
         return {"saved": True, "event": event.model_dump(mode="json")}
+
+    if request.action == "edit_recurring_event":
+        edit_input = AssistantEditEvent.model_validate(arguments)
+        event = RecurringEvent(
+            id=edit_input.event_id,
+            title=edit_input.title,
+            category=edit_input.category,
+            weekdays=edit_input.weekdays,
+            start=edit_input.start,
+            end=edit_input.end,
+            end_date=edit_input.end_date,
+        )
+        with connect_db() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE recurring_events
+                SET title = ?, category = ?, weekdays_json = ?, start_time = ?, end_time = ?, end_date = ?
+                WHERE user_id = ? AND event_id = ?
+                """,
+                (
+                    event.title,
+                    event.category,
+                    json.dumps(event.weekdays, ensure_ascii=False),
+                    event.start,
+                    event.end,
+                    event.end_date.isoformat() if event.end_date else None,
+                    user["id"],
+                    event.id,
+                ),
+            )
+            if cursor.rowcount == 0:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Событие не найдено")
+            connection.execute("UPDATE users SET schedule_completed = 0 WHERE id = ?", (user["id"],))
+        return {"saved": True, "event": event.model_dump(mode="json")}
+
+    if request.action == "delete_recurring_event":
+        delete_input = AssistantDeleteEvent.model_validate(arguments)
+        with connect_db() as connection:
+            cursor = connection.execute(
+                "DELETE FROM recurring_events WHERE user_id = ? AND event_id = ?",
+                (user["id"], delete_input.event_id),
+            )
+            if cursor.rowcount == 0:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Событие не найдено")
+            connection.execute("UPDATE users SET schedule_completed = 0 WHERE id = ?", (user["id"],))
+        return {"saved": True, "event_id": delete_input.event_id}
 
     if request.action == "delete_planned_block":
         delete_input = AssistantDeletePlannedBlock.model_validate(arguments)
@@ -1599,6 +2057,65 @@ def save_schedule(
     )
     updated_at = time.time()
     with connect_db() as connection:
+        event_rows = connection.execute(
+            """
+            SELECT event_id AS id, title, category, weekdays_json,
+                   start_time AS start, end_time AS end, end_date
+            FROM recurring_events WHERE user_id = ?
+            """,
+            (user["id"],),
+        ).fetchall()
+        events = [
+            RecurringEvent(
+                id=row["id"],
+                title=row["title"],
+                category=row["category"],
+                weekdays=json.loads(row["weekdays_json"]),
+                start=row["start"],
+                end=row["end"],
+                end_date=date.fromisoformat(row["end_date"]) if row["end_date"] else None,
+            )
+            for row in event_rows
+        ]
+        planned_blocks = [
+            PlannedBlock(
+                id=row["block_id"],
+                title=row["title"],
+                date=date.fromisoformat(row["block_date"]),
+                start=row["start_time"],
+                end=row["end_time"],
+            )
+            for row in connection.execute(
+                """
+                SELECT block_id, title, block_date, start_time, end_time
+                FROM planned_blocks WHERE user_id = ?
+                """,
+                (user["id"],),
+            ).fetchall()
+        ]
+        for task in schedule.tasks:
+            if task.done or task.deadline_date is None or task.start_time is None:
+                continue
+            conflict = _find_task_time_conflict(
+                AssistantAddTask(
+                    title=task.title,
+                    duration=task.duration,
+                    deadline_date=task.deadline_date,
+                    start_time=task.start_time,
+                ),
+                [existing for existing in schedule.tasks if existing.id != task.id],
+                events,
+                planned_blocks,
+            )
+            if conflict is not None:
+                conflict_type, conflict_title = conflict
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"Задача «{task.title}» пересекается с {conflict_type} "
+                        f"«{conflict_title}»."
+                    ),
+                )
         connection.execute(
             """
             INSERT INTO user_schedule (user_id, tasks_json, updated_at)
@@ -1631,7 +2148,6 @@ def logout(
         token_hash = hashlib.sha256(session_token.encode("utf-8")).hexdigest()
         with connect_db() as connection:
             connection.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
-    response.delete_cookie(key=SESSION_COOKIE, path="/", httponly=True, secure=COOKIE_SECURE, samesite="lax")
     response.delete_cookie(key=SESSION_COOKIE, path="/", httponly=True, secure=COOKIE_SECURE, samesite="lax")
 
 

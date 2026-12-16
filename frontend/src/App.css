@@ -1380,6 +1380,20 @@
   font-size: 0.78rem;
 }
 
+.assistant-sharing-consent {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  color: #aab9c8;
+  font-size: 0.78rem;
+  line-height: 1.35;
+}
+
+.assistant-sharing-consent input {
+  margin-top: 2px;
+  accent-color: #74b9ff;
+}
+
 .quick-actions {
   display: flex;
   flex-wrap: wrap;
@@ -1897,4 +1911,78 @@ button:hover {
   .recurring-panel-home .day-switcher {
     flex-wrap: wrap;
   }
+}
+
+.app-shell[data-theme="light"] {
+  color-scheme: light;
+  background: #fff;
+  border-color: #dce3ed;
+  box-shadow: 0 24px 56px rgba(37, 51, 74, 0.16);
+}
+
+.app-shell[data-theme="light"] :where(*) {
+  color: #253247;
+}
+
+.app-shell[data-theme="light"] .sidebar {
+  background: #f2f5fa;
+  border-color: #dce3ed;
+}
+
+.app-shell[data-theme="light"] .nav-item.active,
+.app-shell[data-theme="light"] .nav-item.active:hover {
+  color: #3545a5;
+}
+
+.app-shell[data-theme="light"] .main-panel {
+  background: linear-gradient(180deg, #fff, #f8faff);
+}
+
+.app-shell[data-theme="light"] .glass,
+.app-shell[data-theme="light"] .calendar-day-dialog,
+.app-shell[data-theme="light"] .onboarding-modal {
+  background: #fff;
+  border-color: #e0e6ef;
+  box-shadow: 0 12px 32px rgba(37, 51, 74, 0.08);
+}
+
+.app-shell[data-theme="light"] .user-box,
+.app-shell[data-theme="light"] .week-day,
+.app-shell[data-theme="light"] .sleep-summary,
+.app-shell[data-theme="light"] .task-item,
+.app-shell[data-theme="light"] .calendar-day-event {
+  background-color: #f5f7fb;
+  border-color: #dce3ed;
+}
+
+.app-shell[data-theme="light"] input:not([type="checkbox"]),
+.app-shell[data-theme="light"] select,
+.app-shell[data-theme="light"] textarea {
+  color: #253247;
+  background: #fff;
+  border-color: #cbd5e1;
+}
+
+.app-shell[data-theme="light"] select option {
+  color: #253247;
+  background: #fff;
+}
+
+.app-shell[data-theme="light"] .primary-btn,
+.app-shell[data-theme="light"] .send-btn {
+  color: #081726;
+}
+
+.app-shell[data-theme="light"] .save-status.saved,
+.app-shell[data-theme="light"] .proposal-status.success {
+  color: #16804b;
+}
+
+.app-shell[data-theme="light"] .save-status.error,
+.app-shell[data-theme="light"] .schedule-error {
+  color: #b42318;
+}
+
+.app-shell[data-theme="light"] .task-item.done .task-main strong {
+  color: #64748b;
 }

@@ -1,11 +1,31 @@
 import { useState } from 'react'
 
+const AUTHENTICATED_BEFORE_KEY = 'smart-time-authenticated-before'
+
+function readAuthenticatedBefore() {
+  try {
+    return window.localStorage.getItem(AUTHENTICATED_BEFORE_KEY) === 'true'
+  } catch (storageError) {
+    console.error('Не удалось прочитать состояние авторизации', storageError)
+    return false
+  }
+}
+
+function rememberAuthentication() {
+  try {
+    window.localStorage.setItem(AUTHENTICATED_BEFORE_KEY, 'true')
+  } catch (storageError) {
+    console.error('Не удалось сохранить состояние авторизации', storageError)
+  }
+}
+
 function AuthScreen({ onAuthenticated, initialError = '' }) {
   const [mode, setMode] = useState('login')
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [error, setError] = useState(initialError)
   const [submitting, setSubmitting] = useState(false)
+  const [hasAuthenticatedBefore, setHasAuthenticatedBefore] = useState(readAuthenticatedBefore)
 
   const handleSubmit = async (event) => {
     event.preventDefault()
@@ -25,6 +45,8 @@ function AuthScreen({ onAuthenticated, initialError = '' }) {
         throw new Error(data.detail || 'Не удалось выполнить запрос')
       }
 
+      rememberAuthentication()
+      setHasAuthenticatedBefore(true)
       onAuthenticated(data.user)
     } catch (requestError) {
       setError(requestError.message || 'Не удалось связаться с сервером авторизации')
@@ -45,7 +67,13 @@ function AuthScreen({ onAuthenticated, initialError = '' }) {
           <span className="brand-mark">S</span>
           <span>Smart Time</span>
         </div>
-        <h1>{mode === 'login' ? 'С возвращением' : 'Создать аккаунт'}</h1>
+        <h1>
+          {mode === 'register'
+            ? 'Создать аккаунт'
+            : hasAuthenticatedBefore
+              ? 'С возвращением'
+              : 'Добро пожаловать'}
+        </h1>
         <p className="auth-description">
           {mode === 'login' ? 'Войдите, чтобы открыть свой планировщик.' : 'Зарегистрируйтесь, чтобы начать планировать.'}
         </p>
