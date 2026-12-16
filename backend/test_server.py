@@ -623,6 +623,36 @@ class AssistantScheduleMutationTests(unittest.TestCase):
         )
         self.assertEqual(get_settings(user)["settings"]["theme"], "light")
 
+    def test_assistant_settings_update_preserves_theme(self) -> None:
+        user = {"id": 1}
+        save_settings(
+            UserSettings(
+                timezone="UTC",
+                preferred_study_time="any",
+                schedule_flexibility="medium",
+                preferred_workload="medium",
+                planning_notes="",
+                theme="light",
+            ),
+            user,
+        )
+
+        apply_assistant_action(
+            AssistantActionRequest(
+                action="edit_settings",
+                arguments={
+                    "timezone": "Europe/Moscow",
+                    "preferred_study_time": "evening",
+                    "schedule_flexibility": "high",
+                    "preferred_workload": "low",
+                    "planning_notes": "Без занятий поздно вечером",
+                },
+            ),
+            user,
+        )
+
+        self.assertEqual(get_settings(user)["settings"]["theme"], "light")
+
     def test_delete_task_removes_it_instead_of_marking_it_done(self) -> None:
         tasks = [
             {"id": 1, "title": "Удалить", "duration": "30 мин", "deadline": "Пн", "done": False},

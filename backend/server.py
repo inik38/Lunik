@@ -1064,6 +1064,8 @@ def _validate_assistant_action(action: str, arguments: dict[str, object]) -> dic
                 "event_id": edit_input.event_id,
                 **event.model_dump(mode="json", exclude={"id"}),
             }
+        if action == "edit_settings":
+            return validated.model_dump(mode="json", exclude_unset=True)
         return validated.model_dump(mode="json")
     except (ValueError, TypeError) as error:
         raise HTTPException(
