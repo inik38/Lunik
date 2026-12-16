@@ -31,6 +31,8 @@ from server import (
     _resolve_task_start_time,
     apply_assistant_action,
     assistant_chat,
+    get_settings,
+    save_settings,
 )
 
 
@@ -585,6 +587,54 @@ class AssistantScheduleMutationTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.database_patch.stop()
         self.temp_directory.cleanup()
+
+    def test_theme_setting_persists_and_planning_updates_keep_it(self) -> None:
+        with database_connection() as connection:
+            connection.execute("DROP TABLE user_settings")
+            connection.execute(
+                """
+                CREATE TABLE user_settings (
+                    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                    timezone TEXT NOT NULL,
+                    sleep_start TEXT NOT NULL,
+                    sleep_end TEXT NOT NULL,
+                    focus_block_minutes INTEGER NOT NULL,
+                    break_minutes INTEGER NOT NULL,
+                    preferred_workload TEXT NOT NULL,
+                    planning_notes TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+        server.initialize_database()
+
+        user = {"id": 1}
+        self.assertEqual(get_settings(user)["settings"]["theme"], "dark")
+
+        save_settings(
+            UserSettings(
+                timezone="UTC",
+                preferred_study_time="any",
+                schedule_flexibility="medium",
+                preferred_workload="medium",
+                planning_notes="",
+                theme="light",
+            ),
+            user,
+        )
+        self.assertEqual(get_settings(user)["settings"]["theme"], "light")
+
+        save_settings(
+            UserSettings(
+                timezone="UTC",
+                preferred_study_time="evening",
+                schedule_flexibility="high",
+                preferred_workload="low",
+                planning_notes="",
+            ),
+            user,
+        )
+        self.assertEqual(get_settings(user)["settings"]["theme"], "light")
 
     def test_delete_task_removes_it_instead_of_marking_it_done(self) -> None:
         tasks = [

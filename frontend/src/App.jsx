@@ -232,6 +232,7 @@ const createDefaultSettings = () => ({
   schedule_flexibility: 'medium',
   preferred_workload: 'medium',
   planning_notes: '',
+  theme: 'dark',
 })
 
 const quickMentions = [
@@ -1126,7 +1127,7 @@ function App() {
   }
 
   return (
-    <div className="app-shell">
+    <div className="app-shell" data-theme={settings.theme}>
       {page === 'calendar' && calendarDayOpen && (
         <div
           className="calendar-day-backdrop"
@@ -1295,6 +1296,17 @@ function App() {
             </div>
             {settingsError && <p className="schedule-error" role="alert">{settingsError}</p>}
             <form className="settings-form" onSubmit={handleSaveSettings}>
+              <label>
+                Цветовая тема
+                <select
+                  value={settings.theme}
+                  onChange={(event) => setSettings((current) => ({ ...current, theme: event.target.value }))}
+                >
+                  <option value="dark">Чёрная</option>
+                  <option value="light">Белая</option>
+                </select>
+              </label>
+
               <label>
                 Часовой пояс (IANA)
                 <input

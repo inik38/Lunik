@@ -113,6 +113,7 @@ class UserSettings(BaseModel):
     schedule_flexibility: Literal["low", "medium", "high"]
     preferred_workload: Literal["low", "medium", "high"]
     planning_notes: str = Field(max_length=1000)
+    theme: Literal["dark", "light"] = "dark"
 
     @field_validator("timezone")
     @classmethod
@@ -540,6 +541,7 @@ def initialize_database() -> None:
                 break_minutes INTEGER NOT NULL,
                 preferred_workload TEXT NOT NULL,
                 planning_notes TEXT NOT NULL,
+                theme TEXT NOT NULL DEFAULT 'dark',
                 updated_at REAL NOT NULL
             );
             CREATE TABLE IF NOT EXISTS recurring_events (
@@ -607,6 +609,7 @@ def initialize_database() -> None:
         for statement in (
             "ALTER TABLE user_settings ADD COLUMN preferred_study_time TEXT NOT NULL DEFAULT 'any'",
             "ALTER TABLE user_settings ADD COLUMN schedule_flexibility TEXT NOT NULL DEFAULT 'medium'",
+            "ALTER TABLE user_settings ADD COLUMN theme TEXT NOT NULL DEFAULT 'dark'",
         ):
             column = statement.split(" ADD COLUMN ", 1)[1].split(" ", 1)[0]
             if column not in settings_columns:
@@ -761,7 +764,7 @@ def get_settings(user: Annotated[sqlite3.Row, Depends(current_user)]) -> dict[st
         settings = connection.execute(
             """
             SELECT timezone, preferred_study_time,
-                   schedule_flexibility, preferred_workload, planning_notes
+                   schedule_flexibility, preferred_workload, planning_notes, theme
             FROM user_settings WHERE user_id = ?
             """,
             (user["id"],),
@@ -775,6 +778,7 @@ def get_settings(user: Annotated[sqlite3.Row, Depends(current_user)]) -> dict[st
                 "schedule_flexibility": "medium",
                 "preferred_workload": "medium",
                 "planning_notes": "",
+                "theme": "dark",
             },
             "initialized": False,
         }
@@ -788,19 +792,29 @@ def save_settings(
 ) -> dict[str, object]:
     updated_at = time.time()
     with connect_db() as connection:
+        theme = settings.theme
+        if "theme" not in settings.model_fields_set:
+            existing_settings = connection.execute(
+                "SELECT theme FROM user_settings WHERE user_id = ?",
+                (user["id"],),
+            ).fetchone()
+            if existing_settings is not None:
+                theme = existing_settings["theme"]
+
         connection.execute(
             """
             INSERT INTO user_settings (
                 user_id, timezone, sleep_start, sleep_end, focus_block_minutes,
                 break_minutes, preferred_workload, planning_notes,
-                preferred_study_time, schedule_flexibility, updated_at
-            ) VALUES (?, ?, '22:30', '07:00', 45, 10, ?, ?, ?, ?, ?)
+                preferred_study_time, schedule_flexibility, theme, updated_at
+            ) VALUES (?, ?, '22:30', '07:00', 45, 10, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 timezone = excluded.timezone,
                 preferred_workload = excluded.preferred_workload,
                 planning_notes = excluded.planning_notes,
                 preferred_study_time = excluded.preferred_study_time,
                 schedule_flexibility = excluded.schedule_flexibility,
+                theme = excluded.theme,
                 updated_at = excluded.updated_at
             """,
             (
@@ -810,6 +824,7 @@ def save_settings(
                 settings.planning_notes,
                 settings.preferred_study_time,
                 settings.schedule_flexibility,
+                theme,
                 updated_at,
             ),
         )
