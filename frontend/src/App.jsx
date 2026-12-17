@@ -233,7 +233,15 @@ const createDefaultSettings = () => ({
   preferred_workload: 'medium',
   planning_notes: '',
   theme: 'dark',
+  reminder_minutes_before: 15,
+  quiet_hours_start: '22:00',
+  quiet_hours_end: '08:00',
 })
+
+const decodeBase64Url = (value) => {
+  const padded = value.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(value.length / 4) * 4, '=')
+  return Uint8Array.from(atob(padded), (character) => character.charCodeAt(0))
+}
 
 const quickMentions = [
   'Что мне делать сейчас?',
@@ -316,6 +324,23 @@ function App() {
   const [settingsOwner, setSettingsOwner] = useState(null)
   const [settingsStatus, setSettingsStatus] = useState('loading')
   const [settingsError, setSettingsError] = useState('')
+  const [pushStatus, setPushStatus] = useState({
+    loading: true,
+    configured: false,
+    subscribed: false,
+    permissionGranted: false,
+    error: '',
+  })
+  const [inAppReminders, setInAppReminders] = useState([])
+  const [inAppReminderError, setInAppReminderError] = useState('')
+  const seenReminderKeysRef = useRef(new Set())
+  const [rescheduleTaskId, setRescheduleTaskId] = useState(() => {
+    const taskId = Number(new URLSearchParams(window.location.search).get('rescheduleTask'))
+    return Number.isSafeInteger(taskId) && taskId > 0 ? taskId : null
+  })
+  const [rescheduleSlots, setRescheduleSlots] = useState([])
+  const [rescheduleStatus, setRescheduleStatus] = useState(rescheduleTaskId ? 'loading' : 'idle')
+  const [rescheduleError, setRescheduleError] = useState('')
   const [events, setEvents] = useState([])
   const [eventsOwner, setEventsOwner] = useState(null)
   const [eventsStatus, setEventsStatus] = useState('loading')
@@ -513,6 +538,123 @@ function App() {
       active = false
     }
   }, [user])
+
+  useEffect(() => {
+    if (!user) return
+
+    let active = true
+    fetch('/api/push/status', { credentials: 'include' })
+      .then(async (response) => {
+        const data = await response.json()
+        if (!response.ok) throw new Error(data.detail || 'Не удалось проверить push-уведомления')
+        return data
+      })
+      .then(async (data) => {
+        const registration = await navigator.serviceWorker?.getRegistration('/service-worker.js')
+        const subscription = await registration?.pushManager.getSubscription()
+        const permissionGranted = 'Notification' in window && Notification.permission === 'granted'
+        if (active) {
+          setPushStatus({
+            loading: false,
+            configured: data.configured,
+            subscribed: data.subscribed && Boolean(subscription),
+            permissionGranted,
+            error: '',
+          })
+        }
+      })
+      .catch((error) => {
+        if (active) {
+          setPushStatus({
+            loading: false,
+            configured: false,
+            subscribed: false,
+            permissionGranted: false,
+            error: error.message || 'Не удалось проверить push-уведомления',
+          })
+        }
+      })
+
+    return () => {
+      active = false
+    }
+  }, [user])
+
+  useEffect(() => {
+    if (!user || !rescheduleTaskId) return
+
+    let active = true
+    fetch(`/api/tasks/${rescheduleTaskId}/reschedule-slots`, { credentials: 'include' })
+      .then(async (response) => {
+        const data = await response.json()
+        if (!response.ok) throw new Error(data.detail || 'Не удалось найти свободные слоты')
+        return data
+      })
+      .then((data) => {
+        if (!active) return
+        setRescheduleSlots(data.slots)
+        setRescheduleStatus('ready')
+      })
+      .catch((error) => {
+        if (!active) return
+        setRescheduleSlots([])
+        setRescheduleError(error.message || 'Не удалось найти свободные слоты')
+        setRescheduleStatus('error')
+      })
+
+    return () => {
+      active = false
+    }
+  }, [user, rescheduleTaskId])
+
+  useEffect(() => {
+    if (
+      !user
+      || pushStatus.loading
+      || (pushStatus.subscribed && pushStatus.permissionGranted)
+      || scheduleOwner !== user.username
+      || settingsOwner !== user.username
+    ) return
+
+    let active = true
+    const checkDueReminders = async () => {
+      try {
+        const timezone = encodeURIComponent(settings.timezone)
+        const response = await fetch(`/api/reminders/due?timezone=${timezone}`, { credentials: 'include' })
+        const data = await response.json()
+        if (!response.ok) throw new Error(data.detail || 'Не удалось проверить напоминания')
+        if (!active) return
+
+        const newReminders = data.reminders.filter((reminder) => {
+          const key = `${user.username}:${reminder.key}`
+          if (seenReminderKeysRef.current.has(key)) return false
+          seenReminderKeysRef.current.add(key)
+          return true
+        })
+        if (newReminders.length) {
+          setInAppReminders((current) => [...current, ...newReminders])
+        }
+        setInAppReminderError('')
+      } catch (error) {
+        if (active) setInAppReminderError(error.message || 'Не удалось проверить напоминания')
+      }
+    }
+
+    void checkDueReminders()
+    const timer = window.setInterval(() => void checkDueReminders(), 60000)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+    }
+  }, [
+    user,
+    pushStatus.loading,
+    pushStatus.subscribed,
+    pushStatus.permissionGranted,
+    scheduleOwner,
+    settingsOwner,
+    settings.timezone,
+  ])
 
   useEffect(() => {
     if (!user) return
@@ -823,7 +965,7 @@ function App() {
         setPlannedBlocks((current) => current.filter((block) => block.id !== data.block_id))
         setPlannedBlocksError('')
       } else if (proposal.action === 'edit_settings') {
-        setSettings(data.settings)
+        setSettings((current) => ({ ...current, ...data.settings }))
       } else if (proposal.action === 'set_weekly_plan') {
         const blocksResponse = await fetch('/api/planned-blocks', { credentials: 'include' })
         const blocksData = await blocksResponse.json()
@@ -876,10 +1018,138 @@ function App() {
     setTasks((current) => current.map((task) => (
       task.id === taskId ? { ...task, done: !task.done } : task
     )))
+    setInAppReminders((current) => current.filter((reminder) => reminder.task.id !== taskId))
   }
 
   const handleDeleteTask = (taskId) => {
     setTasks((current) => current.filter((task) => task.id !== taskId))
+    setInAppReminders((current) => current.filter((reminder) => reminder.task.id !== taskId))
+  }
+
+  const openTaskReschedule = (taskId) => {
+    const url = new URL(window.location.href)
+    url.searchParams.set('rescheduleTask', String(taskId))
+    window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`)
+    setRescheduleTaskId(taskId)
+    setRescheduleStatus('loading')
+    setRescheduleError('')
+  }
+
+  const closeTaskReschedule = () => {
+    const url = new URL(window.location.href)
+    url.searchParams.delete('rescheduleTask')
+    window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`)
+    setRescheduleTaskId(null)
+    setRescheduleSlots([])
+    setRescheduleStatus('idle')
+    setRescheduleError('')
+  }
+
+  const handleRescheduleTask = async (slot) => {
+    if (!rescheduleTaskId) return
+    setRescheduleStatus('saving')
+    setRescheduleError('')
+    try {
+      const response = await fetch(`/api/tasks/${rescheduleTaskId}/reschedule`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          deadline_date: slot.date,
+          start_time: slot.start_time,
+        }),
+      })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Не удалось перенести задачу')
+      setTasks((current) => current.map((task) => (
+        task.id === data.task.id ? data.task : task
+      )))
+      setInAppReminders((current) => current.filter((reminder) => reminder.task.id !== data.task.id))
+      closeTaskReschedule()
+    } catch (error) {
+      setRescheduleError(error.message || 'Не удалось перенести задачу')
+      setRescheduleStatus('ready')
+    }
+  }
+
+  const handleEnablePush = async () => {
+    setPushStatus((current) => ({ ...current, loading: true, error: '' }))
+    try {
+      if (
+        !window.isSecureContext
+        && !['localhost', '127.0.0.1'].includes(window.location.hostname)
+      ) {
+        throw new Error('Для push-уведомлений нужен HTTPS')
+      }
+      if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+        throw new Error('Этот браузер не поддерживает push-уведомления')
+      }
+
+      let permission = Notification.permission
+      if (permission === 'default') permission = await Notification.requestPermission()
+      if (permission !== 'granted') throw new Error('Разрешите уведомления в настройках браузера')
+
+      const keyResponse = await fetch('/api/push/public-key', { credentials: 'include' })
+      const keyData = await keyResponse.json()
+      if (!keyResponse.ok) throw new Error(keyData.detail || 'Не удалось получить ключ уведомлений')
+
+      const registration = await navigator.serviceWorker.register('/service-worker.js')
+      const existingSubscription = await registration.pushManager.getSubscription()
+      const subscription = existingSubscription || await registration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: decodeBase64Url(keyData.public_key),
+      })
+      const response = await fetch('/api/push/subscriptions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ ...subscription.toJSON(), timezone: settings.timezone }),
+      })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Не удалось включить уведомления')
+      setPushStatus({
+        loading: false,
+        configured: true,
+        subscribed: data.subscribed,
+        permissionGranted: true,
+        error: '',
+      })
+      setInAppReminders([])
+    } catch (error) {
+      setPushStatus((current) => ({
+        ...current,
+        loading: false,
+        error: error.message || 'Не удалось включить уведомления',
+      }))
+    }
+  }
+
+  const handleDisablePush = async () => {
+    setPushStatus((current) => ({ ...current, loading: true, error: '' }))
+    try {
+      const response = await fetch('/api/push/subscriptions', {
+        method: 'DELETE',
+        credentials: 'include',
+      })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Не удалось отключить уведомления')
+      setPushStatus((current) => ({
+        ...current,
+        loading: false,
+        subscribed: data.subscribed,
+        permissionGranted: 'Notification' in window && Notification.permission === 'granted',
+        error: '',
+      }))
+      const registration = await navigator.serviceWorker?.getRegistration('/service-worker.js')
+      const subscription = await registration?.pushManager.getSubscription()
+      if (subscription) await subscription.unsubscribe()
+    } catch (error) {
+      setPushStatus((current) => ({
+        ...current,
+        loading: false,
+        error: error.message || 'Не удалось отключить уведомления',
+      }))
+    }
   }
 
   const handleOpenWeeklySchedule = () => {
@@ -1056,6 +1326,9 @@ function App() {
     setSettingsOwner(null)
     setSettingsStatus('loading')
     setSettingsError('')
+    setPushStatus({ loading: true, configured: false, subscribed: false, permissionGranted: false, error: '' })
+    setInAppReminders([])
+    setInAppReminderError('')
     setEvents([])
     setEventsOwner(null)
     setEventsStatus('loading')
@@ -1077,6 +1350,7 @@ function App() {
     try {
       const response = await fetch('/api/logout', { method: 'POST', credentials: 'include' })
       if (!response.ok) throw new Error('Не удалось завершить сессию')
+      closeTaskReschedule()
       setUser(null)
       setTasks([])
       setScheduleCompleted(false)
@@ -1093,6 +1367,9 @@ function App() {
       setSettingsOwner(null)
       setSettingsStatus('loading')
       setSettingsError('')
+      setPushStatus({ loading: true, configured: false, subscribed: false, permissionGranted: false, error: '' })
+      setInAppReminders([])
+      setInAppReminderError('')
       setEvents([])
       setEventsOwner(null)
       setEventsStatus('loading')
@@ -1226,6 +1503,76 @@ function App() {
           </section>
         </div>
       )}
+      {rescheduleTaskId && (
+        <div
+          className="calendar-day-backdrop"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && rescheduleStatus !== 'saving') {
+              closeTaskReschedule()
+            }
+          }}
+        >
+          <section
+            className="calendar-day-dialog schedule-completion-dialog reschedule-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="reschedule-title"
+          >
+            <header className="calendar-day-header">
+              <div>
+                <span className="eyebrow">Перенос задачи</span>
+                <h2 id="reschedule-title">
+                  {tasks.find((task) => task.id === rescheduleTaskId)?.title || 'Выбери новое время'}
+                </h2>
+              </div>
+              <button
+                className="ghost-btn"
+                type="button"
+                aria-label="Закрыть перенос задачи"
+                disabled={rescheduleStatus === 'saving'}
+                onClick={closeTaskReschedule}
+              >
+                ×
+              </button>
+            </header>
+            <p className="schedule-completion-copy">
+              Подходящие слоты не пересекаются с задачами и событиями в твоём расписании.
+            </p>
+            {rescheduleStatus === 'loading' && <p className="empty-events">Ищем свободные слоты…</p>}
+            {rescheduleError && <p className="schedule-error" role="alert">{rescheduleError}</p>}
+            {rescheduleStatus === 'ready' && rescheduleSlots.length > 0 && (
+              <div className="reschedule-slots">
+                {rescheduleSlots.map((slot) => (
+                  <button
+                    className="reschedule-slot"
+                    key={`${slot.date}-${slot.start_time}`}
+                    type="button"
+                    disabled={rescheduleStatus === 'saving'}
+                    onClick={() => void handleRescheduleTask(slot)}
+                  >
+                    <strong>{formatDateKey(slot.date)}</strong>
+                    <span>{slot.start_time}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+            {rescheduleStatus === 'ready' && rescheduleSlots.length === 0 && (
+              <p className="empty-events">В ближайшие 7 дней свободных слотов не найдено.</p>
+            )}
+            {rescheduleStatus === 'saving' && <p className="empty-events">Переносим задачу…</p>}
+            <div className="schedule-completion-actions">
+              <button
+                className="ghost-btn"
+                type="button"
+                disabled={rescheduleStatus === 'saving'}
+                onClick={closeTaskReschedule}
+              >
+                Закрыть
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
       {onboardingOpen && (
         <OnboardingModal
           onComplete={(startSchedule) => {
@@ -1282,6 +1629,34 @@ function App() {
           </div>}
         </header>
 
+        {inAppReminderError && <p className="schedule-error" role="alert">{inAppReminderError}</p>}
+        {inAppReminders.map((reminder) => (
+          <section className="in-app-reminder" key={reminder.key} role="status">
+          <div>
+            <strong>Напоминание о задаче</strong>
+            <span>{reminder.task.title}</span>
+          </div>
+          <div className="in-app-reminder-actions">
+            <button
+              className="task-reschedule"
+              type="button"
+              onClick={() => openTaskReschedule(reminder.task.id)}
+            >
+              Подобрать время
+            </button>
+            <button
+              className="task-delete"
+              type="button"
+              onClick={() => setInAppReminders((current) => (
+                current.filter((item) => item.key !== reminder.key)
+              ))}
+            >
+              Скрыть
+            </button>
+          </div>
+          </section>
+        ))}
+
         {page === 'settings' ? (
           <section className="settings-panel glass">
             <div className="panel-header">
@@ -1291,6 +1666,33 @@ function App() {
               </span>
             </div>
             {settingsError && <p className="schedule-error" role="alert">{settingsError}</p>}
+            <section className="push-settings">
+              <div>
+                <h3>Push-напоминания</h3>
+                <p>
+                  {pushStatus.subscribed && pushStatus.permissionGranted
+                    ? 'Уведомления включены для этого аккаунта.'
+                    : pushStatus.subscribed
+                      ? 'Разрешение браузера отключено. Включи его в настройках браузера или отключи push-подписку здесь.'
+                    : pushStatus.configured
+                      ? 'Разрешите уведомления в браузере, чтобы получать их даже с закрытой вкладкой.'
+                      : 'Чтобы включить уведомления, администратору нужно настроить VAPID-ключи на сервере.'}
+                </p>
+              </div>
+              <button
+                className={pushStatus.subscribed ? 'ghost-btn' : 'primary-btn'}
+                type="button"
+                disabled={pushStatus.loading || !pushStatus.configured}
+                onClick={() => void (pushStatus.subscribed ? handleDisablePush() : handleEnablePush())}
+              >
+                {pushStatus.loading
+                  ? 'Проверяем…'
+                  : pushStatus.subscribed
+                    ? 'Отключить уведомления'
+                    : 'Включить уведомления'}
+              </button>
+              {pushStatus.error && <p className="schedule-error" role="alert">{pushStatus.error}</p>}
+            </section>
             <form className="settings-form" onSubmit={handleSaveSettings}>
               <label>
                 Цветовая тема
@@ -1351,6 +1753,49 @@ function App() {
                   <option value="high">Высокая — можно свободно менять время задач</option>
                 </select>
               </label>
+
+              <label>
+                Напоминать о задаче
+                <select
+                  value={settings.reminder_minutes_before}
+                  onChange={(event) => setSettings((current) => ({
+                    ...current,
+                    reminder_minutes_before: Number(event.target.value),
+                  }))}
+                >
+                  <option value="5">За 5 минут</option>
+                  <option value="10">За 10 минут</option>
+                  <option value="15">За 15 минут</option>
+                  <option value="30">За 30 минут</option>
+                  <option value="60">За 1 час</option>
+                </select>
+                <small>Если время задачи не указано, напомним в 09:00 в день дедлайна.</small>
+              </label>
+
+              <div className="settings-row">
+                <label>
+                  Начало тихих часов
+                  <input
+                    type="time"
+                    value={settings.quiet_hours_start}
+                    onChange={(event) => setSettings((current) => ({
+                      ...current,
+                      quiet_hours_start: event.target.value,
+                    }))}
+                  />
+                </label>
+                <label>
+                  Конец тихих часов
+                  <input
+                    type="time"
+                    value={settings.quiet_hours_end}
+                    onChange={(event) => setSettings((current) => ({
+                      ...current,
+                      quiet_hours_end: event.target.value,
+                    }))}
+                  />
+                </label>
+              </div>
 
               <label>
                 Пожелания к планированию
@@ -1920,14 +2365,25 @@ function App() {
                         </small>
                       </div>
                     </div>
-                    <button
-                      className="task-delete"
-                      type="button"
-                      aria-label={`Удалить задачу «${task.title}»`}
-                      onClick={() => handleDeleteTask(task.id)}
-                    >
-                      Удалить
-                    </button>
+                    <div className="task-list-actions">
+                      {!task.done && (
+                        <button
+                          className="task-reschedule"
+                          type="button"
+                          onClick={() => openTaskReschedule(task.id)}
+                        >
+                          Перенести
+                        </button>
+                      )}
+                      <button
+                        className="task-delete"
+                        type="button"
+                        aria-label={`Удалить задачу «${task.title}»`}
+                        onClick={() => handleDeleteTask(task.id)}
+                      >
+                        Удалить
+                      </button>
+                    </div>
                   </article>
                 ))}
               </div>

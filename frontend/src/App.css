@@ -638,6 +638,70 @@
   margin-top: 20px;
 }
 
+.push-settings {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 20px;
+  padding: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.push-settings h3 {
+  margin: 0;
+  color: #edf4ff;
+  font-size: 0.95rem;
+}
+
+.push-settings p {
+  margin: 6px 0 0;
+  color: #9aaac5;
+  font-size: 0.82rem;
+  line-height: 1.5;
+}
+
+.push-settings .schedule-error {
+  flex-basis: 100%;
+}
+
+.in-app-reminder {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 14px 0;
+  padding: 14px 16px;
+  border: 1px solid rgba(122, 160, 255, 0.3);
+  border-radius: 14px;
+  background: rgba(110, 116, 255, 0.1);
+}
+
+.in-app-reminder > div:first-child {
+  display: grid;
+  gap: 4px;
+}
+
+.in-app-reminder strong {
+  color: #edf4ff;
+  font-size: 0.86rem;
+}
+
+.in-app-reminder span {
+  color: #b6c4dc;
+  font-size: 0.84rem;
+}
+
+.in-app-reminder-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
 .settings-form label,
 .event-form label {
   display: flex;
@@ -1087,6 +1151,44 @@
   flex-wrap: wrap;
   gap: 10px;
   padding: 22px 24px 0;
+}
+
+.reschedule-slots {
+  display: grid;
+  gap: 10px;
+  padding: 18px 24px 0;
+}
+
+.reschedule-slot {
+  display: flex;
+  justify-content: space-between;
+  gap: 14px;
+  width: 100%;
+  padding: 13px 15px;
+  border: 1px solid rgba(122, 160, 255, 0.28);
+  border-radius: 12px;
+  background: rgba(110, 116, 255, 0.12);
+  color: #edf4ff;
+  text-align: left;
+  cursor: pointer;
+}
+
+.reschedule-slot span {
+  color: #a9c5ff;
+  font-weight: 700;
+}
+
+.reschedule-slot:disabled {
+  cursor: wait;
+  opacity: 0.6;
+}
+
+.reschedule-dialog > .empty-events {
+  margin: 16px 24px 0;
+}
+
+.reschedule-dialog > .schedule-error {
+  margin: 12px 24px 0;
 }
 
 .calendar-day-header {
@@ -1652,6 +1754,22 @@
 
 .task-delete:hover {
   color: #fff;
+}
+
+.task-list-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.task-reschedule {
+  border: 1px solid rgba(122, 160, 255, 0.28);
+  border-radius: 9px;
+  padding: 5px 9px;
+  background: rgba(110, 116, 255, 0.12);
+  color: #cbd8ff;
+  font-size: 0.75rem;
+  cursor: pointer;
 }
 
 .task-form {
