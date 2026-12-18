@@ -1417,7 +1417,7 @@ function App() {
 
   return (
     <div className="app-shell" data-theme={settings.theme}>
-      {page === 'calendar' && calendarDayOpen && (
+      {calendarDayOpen && (
         <div
           className="calendar-day-backdrop"
           onMouseDown={(event) => {
@@ -1959,10 +1959,25 @@ function App() {
                     return (
                       <section className="week-day" key={dateKey(date)}>
                         <h3>
-                          <span>{date.toLocaleDateString('ru-RU', { weekday: 'long' })}</span>
-                          <time dateTime={dateKey(date)}>
-                            {date.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' })}
-                          </time>
+                          <button
+                            className="week-day-open"
+                            type="button"
+                            aria-label={`Открыть ${date.toLocaleDateString('ru-RU', { weekday: 'long', day: 'numeric', month: 'long' })}, записей: ${dayBlocks.length}`}
+                            onClick={() => {
+                              setCalendarDate(date)
+                              setCalendarDayOpen(true)
+                            }}
+                          >
+                            <span className="week-day-name-full">{date.toLocaleDateString('ru-RU', { weekday: 'long' })}</span>
+                            <span className="week-day-name-short">{date.toLocaleDateString('ru-RU', { weekday: 'short' })}</span>
+                            <time dateTime={dateKey(date)}>
+                              <span className="week-day-date-full">
+                                {date.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' })}
+                              </span>
+                              <span className="week-day-date-short">{date.getDate()}</span>
+                            </time>
+                            <span className="week-day-count">{dayBlocks.length}</span>
+                          </button>
                         </h3>
                         {dayBlocks.length === 0 && (
                           <p className="week-empty">Нет задач и событий</p>
