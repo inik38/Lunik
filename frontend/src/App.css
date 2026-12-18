@@ -960,6 +960,30 @@
   text-transform: none;
 }
 
+.week-day-open {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.week-day-open:hover {
+  transform: none;
+}
+
+.week-day-name-short,
+.week-day-count,
+.week-day-date-short {
+  display: none;
+}
+
 .week-empty {
   color: #7d8daa;
   font-size: 0.72rem;
@@ -2054,6 +2078,111 @@ button:hover {
   .schedule-item {
     grid-template-columns: 54px minmax(0, 1fr);
     gap: 8px;
+  }
+
+  .week-grid-scroll,
+  .month-grid-scroll {
+    overflow-x: visible;
+  }
+
+  .week-grid {
+    min-width: 0;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    gap: 1px;
+  }
+
+  .week-day {
+    min-height: 60px;
+    padding: 5px 1px;
+    border-radius: 8px;
+  }
+
+  .week-day h3 {
+    margin-bottom: 0;
+    font-size: 0.62rem;
+  }
+
+  .week-day-name-full,
+  .week-event,
+  .week-empty {
+    display: none;
+  }
+
+  .week-day-name-short {
+    display: inline;
+  }
+
+  .week-day-open {
+    min-height: 48px;
+    gap: 2px;
+    justify-content: center;
+  }
+
+  .week-day h3 time {
+    font-size: 0.55rem;
+  }
+
+  .week-day-date-full {
+    display: none;
+  }
+
+  .week-day-date-short {
+    display: inline;
+  }
+
+  .week-day-count {
+    display: inline-flex;
+    min-width: 14px;
+    min-height: 14px;
+    align-items: center;
+    justify-content: center;
+    border-radius: 999px;
+    background: rgba(110, 116, 255, 0.2);
+    color: #cbd8ff;
+    font-size: 0.55rem;
+    line-height: 1;
+  }
+
+  .month-grid {
+    min-width: 0;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    gap: 3px;
+  }
+
+  .month-weekday {
+    padding: 5px 0;
+    font-size: 0.64rem;
+  }
+
+  .month-day {
+    min-height: 42px;
+    align-items: center;
+    gap: 3px;
+    padding: 4px 1px;
+    border-radius: 8px;
+  }
+
+  .month-day-number {
+    font-size: 0.74rem;
+  }
+
+  .month-day-events {
+    flex-direction: row;
+    justify-content: center;
+    gap: 2px;
+  }
+
+  .month-event {
+    width: 5px;
+    height: 5px;
+    flex: 0 0 5px;
+    padding: 0;
+    border-radius: 50%;
+    font-size: 0;
+  }
+
+  .month-more {
+    display: none;
   }
 
   .calendar-toolbar {
