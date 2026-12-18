@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from collections.abc import Generator
 from contextlib import closing, contextmanager
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -23,6 +23,7 @@ from server import (
     RecurringEventUpdate,
     ScheduleCompletionUpdate,
     ScheduleTask,
+    SleepLogUpdate,
     TaskRescheduleRequest,
     UserSettings,
     WeeklyPlanProposal,
@@ -37,6 +38,7 @@ from server import (
     apply_assistant_action,
     assistant_chat,
     get_settings,
+    save_sleep_log,
     save_settings,
 )
 
@@ -1141,6 +1143,62 @@ class ReminderScheduleTests(unittest.TestCase):
 
         self.assertEqual(slots[0], {"date": "2026-12-16", "start_time": "10:30"})
         self.assertEqual(len(slots), 3)
+
+
+class SleepLogTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_directory = tempfile.TemporaryDirectory()
+        self.database_path = Path(self.temp_directory.name) / "sleep.sqlite3"
+        self.database_patch = patch("server.DATABASE_PATH", self.database_path)
+        self.database_patch.start()
+        server.initialize_database()
+        with database_connection() as connection:
+            connection.execute(
+                "INSERT INTO users (id, username, password_hash, created_at) VALUES (1, ?, ?, ?)",
+                ("planner", "unused", 0),
+            )
+        save_settings(
+            UserSettings(
+                timezone="Asia/Tokyo",
+                preferred_study_time="any",
+                schedule_flexibility="medium",
+                preferred_workload="medium",
+                planning_notes="",
+            ),
+            {"id": 1},
+        )
+
+    def tearDown(self) -> None:
+        self.database_patch.stop()
+        self.temp_directory.cleanup()
+
+    def test_sleep_log_uses_account_date_and_rejects_future_dates(self) -> None:
+        server_date = date.today()
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                current = cls.combine(
+                    server_date,
+                    datetime_time(16, 0),
+                    tzinfo=timezone.utc,
+                )
+                return current.astimezone(tz) if tz else current.replace(tzinfo=None)
+
+        with patch("server.datetime", FixedDateTime):
+            result = save_sleep_log(
+                SleepLogUpdate(date=server_date + timedelta(days=1), hours=7.5),
+                {"id": 1},
+            )
+
+            with self.assertRaises(server.HTTPException) as error:
+                save_sleep_log(
+                    SleepLogUpdate(date=server_date + timedelta(days=2), hours=7.5),
+                    {"id": 1},
+                )
+
+        self.assertEqual(result["date"], (server_date + timedelta(days=1)).isoformat())
+        self.assertEqual(error.exception.status_code, 422)
 
 
 class PushReminderDeliveryTests(unittest.TestCase):

@@ -237,14 +237,6 @@ class SleepLogUpdate(BaseModel):
     date: date
     hours: float = Field(ge=0, le=24)
 
-    @field_validator("date")
-    @classmethod
-    def validate_sleep_date(cls, value: date) -> date:
-        if value > date.today():
-            raise ValueError("Нельзя записать сон за будущую дату")
-        return value
-
-
 class AnalyticsSnapshot(BaseModel):
     date: date
     total_tasks: int = Field(ge=0)
@@ -1132,6 +1124,19 @@ def save_sleep_log(
     log: SleepLogUpdate,
     user: Annotated[sqlite3.Row, Depends(current_user)],
 ) -> dict[str, object]:
+    try:
+        timezone_info = ZoneInfo(str(get_settings(user)["settings"]["timezone"]))
+    except ZoneInfoNotFoundError as error:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="В настройках указан некорректный часовой пояс",
+        ) from error
+    if log.date > datetime.now(timezone_info).date():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Нельзя записать сон за будущую дату",
+        )
+
     with connect_db() as connection:
         connection.execute(
             """
