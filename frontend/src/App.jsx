@@ -281,6 +281,12 @@ const describeProposal = (proposal, tasks, plannedBlocks, events) => {
     const startTime = args.start_time ? `, начало в ${args.start_time}` : ''
     return `Добавить задачу «${args.title}»: ${args.duration}, дедлайн ${deadline}${startTime}.`
   }
+  if (action === 'reschedule_task') {
+    const task = tasks.find((item) => item.id === args.task_id)
+    const currentDate = task?.deadline_date ? formatDateKey(task.deadline_date) : 'без даты'
+    const currentTime = task?.start_time ? ` в ${task.start_time}` : ''
+    return `Перенести задачу «${task?.title ?? `#${args.task_id}`}» с ${currentDate}${currentTime} на ${formatDateKey(args.deadline_date)} в ${args.start_time}.`
+  }
   if (action === 'mark_task_done') {
     const task = tasks.find((item) => item.id === args.task_id)
     return `Отметить выполненной задачу «${task?.title ?? `#${args.task_id}`}».`
@@ -1066,6 +1072,11 @@ function App() {
 
       if (proposal.action === 'add_task') {
         setTasks((current) => [...current, data.task])
+      } else if (proposal.action === 'reschedule_task') {
+        setTasks((current) => current.map((task) => (
+          task.id === data.task.id ? data.task : task
+        )))
+        setInAppReminders((current) => current.filter((reminder) => reminder.task.id !== data.task.id))
       } else if (proposal.action === 'mark_task_done') {
         setTasks((current) => current.map((task) => (
           task.id === data.task_id ? { ...task, done: true } : task

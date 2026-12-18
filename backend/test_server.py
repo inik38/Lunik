@@ -237,6 +237,55 @@ class AssistantScheduleTests(unittest.TestCase):
         self.assertIn("удаление постоянных событий", result["message"])
         completion.assert_not_called()
 
+    def test_assistant_can_propose_rescheduling_an_existing_task(self) -> None:
+        task = ScheduleTask(
+            id=3,
+            title="Подготовить доклад",
+            duration="40 минут",
+            deadline=server.WEEKDAYS[(date.today() + timedelta(days=3)).weekday()],
+            deadline_date=date.today() + timedelta(days=3),
+            start_time="10:00",
+            done=False,
+        )
+        new_date = task.deadline_date + timedelta(days=1)
+        completion_result = {
+            "content": "Предлагаю перенести задачу.",
+            "tool_calls": [
+                {
+                    "function": {
+                        "name": "reschedule_task",
+                        "arguments": json.dumps(
+                            {
+                                "task_id": task.id,
+                                "deadline_date": new_date.isoformat(),
+                                "start_time": "12:30",
+                            }
+                        ),
+                    }
+                }
+            ],
+        }
+
+        with (
+            patch("server._get_user_schedule_tasks", return_value=[task]),
+            patch("server._gemini_chat_completion", return_value=completion_result),
+        ):
+            result = assistant_chat(
+                make_request("Перенеси доклад на следующий день к 12:30", [task]),
+                {"id": 1},
+            )
+
+        self.assertEqual(len(result["proposals"]), 1)
+        self.assertEqual(result["proposals"][0]["action"], "reschedule_task")
+        self.assertEqual(
+            result["proposals"][0]["arguments"],
+            {
+                "task_id": task.id,
+                "deadline_date": new_date.isoformat(),
+                "start_time": "12:30",
+            },
+        )
+
     def test_assistant_asks_to_move_task_when_time_is_occupied_by_task(self) -> None:
         existing_task = ScheduleTask(
             id=1,
@@ -364,12 +413,20 @@ class AssistantScheduleTests(unittest.TestCase):
             tool for tool in ASSISTANT_TOOLS
             if tool["function"]["name"] == "add_task"
         )["function"]["parameters"]
+        reschedule_tool = next(
+            tool for tool in ASSISTANT_TOOLS
+            if tool["function"]["name"] == "reschedule_task"
+        )["function"]["parameters"]
 
         self.assertIn("deadline_date", add_task_tool["required"])
         self.assertNotIn("start_time", add_task_tool["required"])
         self.assertIn("start_time", add_task_tool["properties"])
         self.assertNotIn("priority", add_task_tool["properties"])
         self.assertNotIn("priority", ScheduleTask.model_fields)
+        self.assertEqual(
+            reschedule_tool["required"],
+            ["task_id", "deadline_date", "start_time"],
+        )
 
     def test_existing_tasks_without_start_time_remain_valid(self) -> None:
         task = ScheduleTask(
@@ -1323,6 +1380,64 @@ class PushReminderDeliveryTests(unittest.TestCase):
 
         self.assertEqual(len(result["reminders"]), 1)
         self.assertEqual(result["reminders"][0]["task"]["title"], task.title)
+
+    def test_assistant_reschedule_action_persists_the_new_slot(self) -> None:
+        due_date = date.today() + timedelta(days=2)
+        task = ScheduleTask(
+            id=8,
+            title="Подготовиться к экзамену",
+            duration="45 мин",
+            deadline=server.WEEKDAYS[due_date.weekday()],
+            deadline_date=due_date,
+            start_time="12:00",
+            done=False,
+        )
+        server.save_schedule(server.ScheduleUpdate(tasks=[task]), {"id": 1})
+        moved_date = due_date + timedelta(days=1)
+
+        result = apply_assistant_action(
+            AssistantActionRequest(
+                action="reschedule_task",
+                arguments={
+                    "task_id": task.id,
+                    "deadline_date": moved_date.isoformat(),
+                    "start_time": "14:30",
+                },
+            ),
+            {"id": 1},
+        )
+
+        self.assertEqual(result["task"]["deadline_date"], moved_date.isoformat())
+        self.assertEqual(result["task"]["start_time"], "14:30")
+        self.assertEqual(server._get_user_schedule_tasks(1)[0].deadline_date, moved_date)
+
+    def test_assistant_cannot_reschedule_a_completed_task(self) -> None:
+        due_date = date.today() + timedelta(days=2)
+        task = ScheduleTask(
+            id=8,
+            title="Подготовиться к экзамену",
+            duration="45 мин",
+            deadline=server.WEEKDAYS[due_date.weekday()],
+            deadline_date=due_date,
+            start_time="12:00",
+            done=True,
+        )
+        server.save_schedule(server.ScheduleUpdate(tasks=[task]), {"id": 1})
+
+        with self.assertRaises(server.HTTPException) as error:
+            apply_assistant_action(
+                AssistantActionRequest(
+                    action="reschedule_task",
+                    arguments={
+                        "task_id": task.id,
+                        "deadline_date": (due_date + timedelta(days=1)).isoformat(),
+                        "start_time": "14:30",
+                    },
+                ),
+                {"id": 1},
+            )
+
+        self.assertEqual(error.exception.status_code, 409)
 
     def test_task_reschedule_persists_the_selected_slot(self) -> None:
         due_date = date.today() + timedelta(days=2)
