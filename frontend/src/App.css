@@ -1891,6 +1891,35 @@ button:hover {
     grid-template-columns: minmax(0, 1fr);
   }
 
+  .week-grid-scroll,
+  .month-grid-scroll {
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: thin;
+  }
+
+  .week-grid-scroll {
+    margin-top: 18px;
+  }
+
+  .week-grid {
+    min-width: 900px;
+    grid-template-columns: repeat(7, minmax(120px, 1fr));
+    gap: 10px;
+    margin-top: 0;
+  }
+
+  .month-grid-scroll {
+    margin-top: 12px;
+  }
+
+  .month-grid {
+    min-width: 560px;
+    gap: 6px;
+    margin-top: 0;
+  }
+
   .content-grid-home .schedule-panel,
   .content-grid-home .assistant-panel {
     min-height: 340px;
@@ -2025,46 +2054,6 @@ button:hover {
   .schedule-item {
     grid-template-columns: 54px minmax(0, 1fr);
     gap: 8px;
-  }
-
-  .week-grid-scroll,
-  .month-grid-scroll {
-    overflow-x: auto;
-    overscroll-behavior-x: contain;
-    -webkit-overflow-scrolling: touch;
-    scrollbar-width: thin;
-  }
-
-  .week-grid-scroll {
-    margin-top: 18px;
-  }
-
-  .week-grid {
-    min-width: 700px;
-    gap: 10px;
-    margin-top: 0;
-  }
-
-  .month-grid-scroll {
-    margin-top: 12px;
-  }
-
-  .month-grid {
-    min-width: 560px;
-    gap: 6px;
-    margin-top: 0;
-  }
-
-  .month-day {
-    min-height: 104px;
-    padding: 8px;
-    border-radius: 12px;
-  }
-
-  .month-event,
-  .month-more {
-    padding: 3px 4px;
-    font-size: 0.63rem;
   }
 
   .calendar-toolbar {
