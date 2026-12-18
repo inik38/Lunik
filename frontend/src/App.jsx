@@ -476,7 +476,8 @@ function App() {
   const monthLabel = calendarMonth.toLocaleDateString('ru-RU', { month: 'long', year: 'numeric' })
   const activeTaskDraft = scheduleDraft
   const setActiveTaskDraft = setScheduleDraft
-  const assistantInputDisabled = assistantLoading
+  const assistantInputDisabled = !user
+    || assistantLoading
     || scheduleOwner !== user.username
     || settingsOwner !== user.username
     || eventsOwner !== user.username
