@@ -357,6 +357,8 @@ function App() {
   const [rescheduleSlots, setRescheduleSlots] = useState([])
   const [rescheduleStatus, setRescheduleStatus] = useState(rescheduleTaskId ? 'loading' : 'idle')
   const [rescheduleError, setRescheduleError] = useState('')
+  const [taskTimePending, setTaskTimePending] = useState(null)
+  const [taskTimeError, setTaskTimeError] = useState('')
   const [events, setEvents] = useState([])
   const [eventsOwner, setEventsOwner] = useState(null)
   const [eventsStatus, setEventsStatus] = useState('loading')
@@ -1134,7 +1136,34 @@ function App() {
     setDraft(createTaskDraft())
   }
 
+  const handleTaskTimeAction = async (taskId, action) => {
+    setTaskTimePending(taskId)
+    setTaskTimeError('')
+    try {
+      const response = await fetch(`/api/tasks/${taskId}/time`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ action }),
+      })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Не удалось сохранить фактическое время')
+      setTasks((current) => current.map((task) => (
+        task.id === data.task.id ? data.task : task
+      )))
+    } catch (error) {
+      setTaskTimeError(error.message || 'Не удалось сохранить фактическое время')
+    } finally {
+      setTaskTimePending(null)
+    }
+  }
+
   const handleToggleTask = (taskId) => {
+    const task = tasks.find((item) => item.id === taskId)
+    if (task?.started_at && !task.done) {
+      void handleTaskTimeAction(taskId, 'finish')
+      return
+    }
     setTasks((current) => current.map((task) => (
       task.id === taskId ? { ...task, done: !task.done } : task
     )))
@@ -2508,7 +2537,12 @@ function App() {
                       <button
                         className="task-check"
                         type="button"
-                        aria-label={task.done ? `Вернуть задачу «${task.title}» в список невыполненных` : `Отметить задачу «${task.title}» выполненной`}
+                        aria-label={task.done
+                          ? `Вернуть задачу «${task.title}» в список невыполненных`
+                          : task.started_at
+                            ? `Завершить задачу «${task.title}» и записать фактическое время`
+                            : `Отметить задачу «${task.title}» выполненной`}
+                        disabled={taskTimePending === task.id}
                         onClick={() => handleToggleTask(task.id)}
                       >
                         {task.done ? '✓' : ''}
@@ -2519,9 +2553,49 @@ function App() {
                           {task.duration} · дедлайн {task.deadline_date ? formatDateKey(task.deadline_date) : task.deadline}
                           {task.start_time ? ` · начало в ${task.start_time}` : ''}
                         </small>
+                        {task.started_at && !task.done && (
+                          <small className="task-time-status">В работе</small>
+                        )}
+                        {task.done && task.actual_duration_minutes != null && (
+                          <small className="task-time-status">
+                            Фактически {task.actual_duration_minutes} мин
+                            {task.extra_time_minutes > 0 ? ` · потребовалось ещё ${task.extra_time_minutes} мин` : ''}
+                          </small>
+                        )}
                       </div>
                     </div>
                     <div className="task-list-actions">
+                      {!task.done && (
+                        task.started_at ? (
+                          <>
+                            <button
+                              className="task-time-action"
+                              type="button"
+                              disabled={taskTimePending === task.id}
+                              onClick={() => void handleTaskTimeAction(task.id, 'extend')}
+                            >
+                              Нужно ещё 15 минут
+                            </button>
+                            <button
+                              className="task-time-action"
+                              type="button"
+                              disabled={taskTimePending === task.id}
+                              onClick={() => void handleTaskTimeAction(task.id, 'finish')}
+                            >
+                              Закончил
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            className="task-time-action"
+                            type="button"
+                            disabled={taskTimePending === task.id}
+                            onClick={() => void handleTaskTimeAction(task.id, 'start')}
+                          >
+                            Начал
+                          </button>
+                        )
+                      )}
                       {!task.done && (
                         <button
                           className="task-reschedule"
@@ -2544,6 +2618,7 @@ function App() {
                 ))}
               </div>
             )}
+            {taskTimeError && <p className="schedule-error" role="alert">{taskTimeError}</p>}
           </div>
         </section>}
           </>

@@ -1801,6 +1801,10 @@
   margin-top: 4px;
 }
 
+.task-main .task-time-status {
+  color: #70d8a6;
+}
+
 .task-main strong {
   overflow-wrap: anywhere;
 }
@@ -1838,6 +1842,21 @@
   color: #cbd8ff;
   font-size: 0.75rem;
   cursor: pointer;
+}
+
+.task-time-action {
+  border: 1px solid rgba(112, 216, 166, 0.28);
+  border-radius: 9px;
+  padding: 5px 9px;
+  background: rgba(57, 191, 164, 0.12);
+  color: #b7f0d2;
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+
+.task-time-action:disabled {
+  opacity: 0.6;
+  cursor: wait;
 }
 
 .task-form {

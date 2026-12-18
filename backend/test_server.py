@@ -25,6 +25,7 @@ from server import (
     ScheduleTask,
     SleepLogUpdate,
     TaskRescheduleRequest,
+    TaskTimeActionRequest,
     UserSettings,
     WeeklyPlanProposal,
     _is_task_recommendation_request,
@@ -1346,6 +1347,69 @@ class PushReminderDeliveryTests(unittest.TestCase):
         self.assertEqual(result["task"]["deadline_date"], moved_date.isoformat())
         self.assertEqual(result["task"]["start_time"], "14:30")
         self.assertEqual(server._get_user_schedule_tasks(1)[0].deadline_date, moved_date)
+
+    def test_task_time_actions_record_actual_duration_and_extra_time(self) -> None:
+        task = ScheduleTask(
+            id=10,
+            title="Подготовить презентацию",
+            duration="30 мин",
+            deadline="Ср",
+            deadline_date=date(2026, 12, 16),
+            done=False,
+        )
+        server.save_schedule(server.ScheduleUpdate(tasks=[task]), {"id": 1})
+        current_time = datetime(2026, 12, 16, 9, 0, tzinfo=timezone.utc)
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return current_time.astimezone(tz) if tz else current_time
+
+        with patch("server.datetime", FixedDateTime):
+            started = server.record_task_time(
+                task.id,
+                TaskTimeActionRequest(action="start"),
+                {"id": 1},
+            )
+            extended = server.record_task_time(
+                task.id,
+                TaskTimeActionRequest(action="extend"),
+                {"id": 1},
+            )
+            current_time = current_time + timedelta(minutes=45, seconds=1)
+            finished = server.record_task_time(
+                task.id,
+                TaskTimeActionRequest(action="finish"),
+                {"id": 1},
+            )
+
+        self.assertEqual(started["task"]["started_at"], "2026-12-16T09:00:00Z")
+        self.assertEqual(extended["task"]["extra_time_minutes"], 15)
+        self.assertEqual(finished["task"]["actual_duration_minutes"], 46)
+        self.assertEqual(finished["task"]["extra_time_minutes"], 15)
+        self.assertTrue(finished["task"]["done"])
+        self.assertIsNone(finished["task"]["started_at"])
+        self.assertEqual(server._get_user_schedule_tasks(1)[0].actual_duration_minutes, 46)
+
+    def test_task_cannot_be_finished_before_it_is_started(self) -> None:
+        task = ScheduleTask(
+            id=11,
+            title="Прочитать главу",
+            duration="20 мин",
+            deadline="Ср",
+            deadline_date=date(2026, 12, 16),
+            done=False,
+        )
+        server.save_schedule(server.ScheduleUpdate(tasks=[task]), {"id": 1})
+
+        with self.assertRaises(server.HTTPException) as error:
+            server.record_task_time(
+                task.id,
+                TaskTimeActionRequest(action="finish"),
+                {"id": 1},
+            )
+
+        self.assertEqual(error.exception.status_code, 409)
 
 
 class PlannedBlockMigrationTests(unittest.TestCase):

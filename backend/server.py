@@ -6,6 +6,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -101,6 +102,9 @@ class ScheduleTask(BaseModel):
     done: bool
     deadline_date: date | None = None
     start_time: str | None = Field(default=None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    started_at: datetime | None = None
+    actual_duration_minutes: int | None = Field(default=None, ge=1)
+    extra_time_minutes: int = Field(default=0, ge=0, le=1440)
 
     @field_validator("title")
     @classmethod
@@ -108,6 +112,13 @@ class ScheduleTask(BaseModel):
         value = value.strip()
         if not value:
             raise ValueError("Название задачи не должно быть пустым")
+        return value
+
+    @field_validator("started_at")
+    @classmethod
+    def validate_started_at_timezone(cls, value: datetime | None) -> datetime | None:
+        if value is not None and value.utcoffset() is None:
+            raise ValueError("Время начала должно содержать часовой пояс")
         return value
 
 
@@ -209,6 +220,10 @@ class PushSubscriptionInput(BaseModel):
 class TaskRescheduleRequest(BaseModel):
     deadline_date: date
     start_time: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+
+class TaskTimeActionRequest(BaseModel):
+    action: Literal["start", "finish", "extend"]
 
 
 class UserSettings(BaseModel):
@@ -2138,6 +2153,9 @@ def assistant_chat(
                 "или указывает другой диапазон без конкретного дня, уточни точную дату и не предлагай задачу. "
                 "Для просьбы составить расписание используй set_weekly_plan; указывай для каждого блока "
                 "точную дату в пределах ближайших 7 дней, чтобы плановые задачи не повторялись каждую неделю. "
+                "При оценке длительности новых задач учитывай actual_duration_minutes и extra_time_minutes "
+                "у выполненных похожих задач как реальные наблюдения; не придумывай данные, если подходящих "
+                "наблюдений нет. "
                 "Пустой список блоков полностью очищает план. Сохраняй постоянные события, не ставь задачи поверх них, учитывай предпочтения "
                 "по времени занятий, продолжительности сна, гибкости расписания и пожелания пользователя. "
                 "Если пользователь задаёт время задачи, передавай start_time в формате HH:MM (24-часовой формат). "
@@ -2663,6 +2681,90 @@ def save_schedule(
             (user["id"], tasks_json, updated_at),
         )
     return {"saved": True, "updated_at": updated_at}
+
+
+@app.post("/api/tasks/{task_id}/time")
+def record_task_time(
+    task_id: int,
+    request: TaskTimeActionRequest,
+    user: Annotated[sqlite3.Row, Depends(current_user)],
+) -> dict[str, object]:
+    with connect_db() as connection:
+        row = connection.execute(
+            "SELECT tasks_json FROM user_schedule WHERE user_id = ?",
+            (user["id"],),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Задача не найдена")
+
+        tasks = [ScheduleTask.model_validate(task) for task in json.loads(row["tasks_json"])]
+        task_index = next((index for index, task in enumerate(tasks) if task.id == task_id), None)
+        if task_index is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Задача не найдена")
+
+        task = tasks[task_index]
+        now = datetime.now(datetime_timezone.utc)
+        if request.action == "start":
+            if task.done:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Выполненную задачу нельзя начать",
+                )
+            if task.started_at is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Задача уже начата",
+                )
+            updated_task = task.model_copy(update={"started_at": now})
+        elif request.action == "extend":
+            if task.done or task.started_at is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Сначала начни задачу, чтобы запросить дополнительное время",
+                )
+            if task.extra_time_minutes > 1425:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Для одной задачи можно запросить не более 24 часов дополнительного времени",
+                )
+            updated_task = task.model_copy(
+                update={"extra_time_minutes": task.extra_time_minutes + 15}
+            )
+        else:
+            if task.done or task.started_at is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Задача ещё не начата",
+                )
+            elapsed = (now - task.started_at).total_seconds()
+            if elapsed < 0:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Время начала задачи находится в будущем",
+                )
+            elapsed_minutes = max(1, math.ceil(elapsed / 60))
+            updated_task = task.model_copy(
+                update={
+                    "started_at": None,
+                    "actual_duration_minutes": (task.actual_duration_minutes or 0) + elapsed_minutes,
+                    "done": True,
+                }
+            )
+
+        tasks[task_index] = updated_task
+        connection.execute(
+            """
+            UPDATE user_schedule
+            SET tasks_json = ?, updated_at = ?
+            WHERE user_id = ?
+            """,
+            (
+                json.dumps([item.model_dump(mode="json") for item in tasks], ensure_ascii=False),
+                time.time(),
+                user["id"],
+            ),
+        )
+    return {"saved": True, "task": updated_task.model_dump(mode="json")}
 
 
 @app.get("/api/tasks/{task_id}/reschedule-slots")
