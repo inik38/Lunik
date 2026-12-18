@@ -258,6 +258,22 @@ const pageLabels = {
   settings: 'Настройки планирования',
 }
 
+const pageIcons = {
+  home: '⌂',
+  schedule: '▦',
+  calendar: '▣',
+  analytics: '◷',
+  settings: '⚙',
+}
+
+const mobilePageLabels = {
+  home: 'Главная',
+  schedule: 'Расписание',
+  calendar: 'Календарь',
+  analytics: 'Аналитика',
+  settings: 'Настройки',
+}
+
 const describeProposal = (proposal, tasks, plannedBlocks, events) => {
   const { action, arguments: args } = proposal
   if (action === 'add_task') {
@@ -1595,13 +1611,17 @@ function App() {
             <button
               key={key}
               className={`nav-item ${page === key ? 'active' : ''}`}
+              aria-label={label}
               aria-current={page === key ? 'page' : undefined}
+              title={label}
               onClick={() => {
                 setPage(key)
                 if (key === 'schedule') setScheduleEditorOpen(true)
               }}
             >
-              {label}
+              <span className="nav-item-icon" aria-hidden="true">{pageIcons[key]}</span>
+              <span className="nav-item-label">{label}</span>
+              <span className="nav-item-label-mobile">{mobilePageLabels[key]}</span>
             </button>
           ))}
         </nav>
@@ -1895,91 +1915,95 @@ function App() {
                     →
                   </button>
                 </div>
-                <div className="month-grid" role="grid" aria-label={`Календарь: ${monthLabel}`}>
-                  {weekDays.map((day) => <span className="month-weekday" key={day}>{day}</span>)}
-                  {monthDays.map((date) => {
-                    const key = dateKey(date)
-                    const dayBlocks = getBlocksForDate(date, events, plannedBlocks, tasks)
-                    const dayEntries = dayBlocks.map((block) => ({ kind: 'event', block }))
-                    return (
-                      <button
-                        key={key}
-                        type="button"
-                        role="gridcell"
-                        aria-pressed={key === dateKey(calendarDate)}
-                        aria-label={`${date.toLocaleDateString('ru-RU')}, записей: ${dayBlocks.length}`}
-                        className={`month-day ${date.getMonth() !== calendarMonth.getMonth() ? 'outside-month' : ''} ${key === dateKey(calendarDate) ? 'selected' : ''}`}
-                        onClick={() => {
-                          setCalendarDate(date)
-                          setCalendarDayOpen(true)
-                        }}
-                      >
-                        <span className="month-day-number">{date.getDate()}</span>
-                        <span className="month-day-events">
-                          {dayEntries.slice(0, 2).map((entry) => (
-                            <span className={`month-event ${categoryStyles[entry.block.category]}`} key={`${entry.block.isTask ? 'task' : entry.block.isPlanned ? 'plan' : 'event'}-${entry.block.id}`}>
-                              {entry.block.start ? `${entry.block.start} ` : ''}{entry.block.title}
-                            </span>
-                          ))}
-                          {dayEntries.length > 2 && <span className="month-more">+{dayEntries.length - 2} ещё</span>}
-                        </span>
-                      </button>
-                    )
-                  })}
+                <div className="month-grid-scroll">
+                  <div className="month-grid" role="grid" aria-label={`Календарь: ${monthLabel}`}>
+                    {weekDays.map((day) => <span className="month-weekday" key={day}>{day}</span>)}
+                    {monthDays.map((date) => {
+                      const key = dateKey(date)
+                      const dayBlocks = getBlocksForDate(date, events, plannedBlocks, tasks)
+                      const dayEntries = dayBlocks.map((block) => ({ kind: 'event', block }))
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          role="gridcell"
+                          aria-pressed={key === dateKey(calendarDate)}
+                          aria-label={`${date.toLocaleDateString('ru-RU')}, записей: ${dayBlocks.length}`}
+                          className={`month-day ${date.getMonth() !== calendarMonth.getMonth() ? 'outside-month' : ''} ${key === dateKey(calendarDate) ? 'selected' : ''}`}
+                          onClick={() => {
+                            setCalendarDate(date)
+                            setCalendarDayOpen(true)
+                          }}
+                        >
+                          <span className="month-day-number">{date.getDate()}</span>
+                          <span className="month-day-events">
+                            {dayEntries.slice(0, 2).map((entry) => (
+                              <span className={`month-event ${categoryStyles[entry.block.category]}`} key={`${entry.block.isTask ? 'task' : entry.block.isPlanned ? 'plan' : 'event'}-${entry.block.id}`}>
+                                {entry.block.start ? `${entry.block.start} ` : ''}{entry.block.title}
+                              </span>
+                            ))}
+                            {dayEntries.length > 2 && <span className="month-more">+{dayEntries.length - 2} ещё</span>}
+                          </span>
+                        </button>
+                      )
+                    })}
+                  </div>
                 </div>
                 <p className="calendar-hint">Нажмите на дату, чтобы открыть список всех записей этого дня.</p>
               </>
             ) : (
-              <div className="week-grid">
-                {weekDates.map((date) => {
-                  const dayBlocks = getBlocksForDate(date, events, plannedBlocks, tasks)
-                  return (
-                    <section className="week-day" key={dateKey(date)}>
-                      <h3>
-                        <span>{date.toLocaleDateString('ru-RU', { weekday: 'long' })}</span>
-                        <time dateTime={dateKey(date)}>
-                          {date.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' })}
-                        </time>
-                      </h3>
-                      {dayBlocks.length === 0 && (
-                        <p className="week-empty">Нет задач и событий</p>
-                      )}
-                      {dayBlocks.map((block) => (
-                        <article
-                          key={`${block.isTask ? 'task' : block.isPlanned ? 'plan' : 'event'}-${block.id}`}
-                          className={`week-event ${categoryStyles[block.category]} ${block.isTask && block.done ? 'completed' : ''}`}
-                        >
-                          <span className="week-event-time">
-                            {block.isTask
-                              ? `${block.start || 'Время не указано'} · ${block.duration}`
-                              : `${block.start}–${block.end}`}
-                          </span>
-                          <strong>{block.title}</strong>
-                          <span className="week-event-type">
-                            {block.isTask ? (block.done ? 'Задача выполнена' : 'Задача') : block.isPlanned ? 'План' : eventCategories[block.category]}
-                          </span>
-                          <div className="event-actions">
-                            <button
-                              type="button"
-                              disabled={block.isTask
-                                ? scheduleOwner !== user.username || scheduleStatus !== 'saved'
-                                : block.isPlanned
-                                  ? plannedBlocksOwner !== user.username
-                                  : eventsOwner !== user.username || eventsStatus === 'loading' || eventsStatus === 'saving'}
-                              onClick={() => {
-                                if (block.isTask) handleDeleteTask(block.id)
-                                else if (block.isPlanned) void handleDeletePlannedBlock(block.id)
-                                else void handleDeleteEvent(block.id)
-                              }}
-                            >
-                              Удалить
-                            </button>
-                          </div>
-                        </article>
-                      ))}
-                    </section>
-                  )
-                })}
+              <div className="week-grid-scroll">
+                <div className="week-grid">
+                  {weekDates.map((date) => {
+                    const dayBlocks = getBlocksForDate(date, events, plannedBlocks, tasks)
+                    return (
+                      <section className="week-day" key={dateKey(date)}>
+                        <h3>
+                          <span>{date.toLocaleDateString('ru-RU', { weekday: 'long' })}</span>
+                          <time dateTime={dateKey(date)}>
+                            {date.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' })}
+                          </time>
+                        </h3>
+                        {dayBlocks.length === 0 && (
+                          <p className="week-empty">Нет задач и событий</p>
+                        )}
+                        {dayBlocks.map((block) => (
+                          <article
+                            key={`${block.isTask ? 'task' : block.isPlanned ? 'plan' : 'event'}-${block.id}`}
+                            className={`week-event ${categoryStyles[block.category]} ${block.isTask && block.done ? 'completed' : ''}`}
+                          >
+                            <span className="week-event-time">
+                              {block.isTask
+                                ? `${block.start || 'Время не указано'} · ${block.duration}`
+                                : `${block.start}–${block.end}`}
+                            </span>
+                            <strong>{block.title}</strong>
+                            <span className="week-event-type">
+                              {block.isTask ? (block.done ? 'Задача выполнена' : 'Задача') : block.isPlanned ? 'План' : eventCategories[block.category]}
+                            </span>
+                            <div className="event-actions">
+                              <button
+                                type="button"
+                                disabled={block.isTask
+                                  ? scheduleOwner !== user.username || scheduleStatus !== 'saved'
+                                  : block.isPlanned
+                                    ? plannedBlocksOwner !== user.username
+                                    : eventsOwner !== user.username || eventsStatus === 'loading' || eventsStatus === 'saving'}
+                                onClick={() => {
+                                  if (block.isTask) handleDeleteTask(block.id)
+                                  else if (block.isPlanned) void handleDeletePlannedBlock(block.id)
+                                  else void handleDeleteEvent(block.id)
+                                }}
+                              >
+                                Удалить
+                              </button>
+                            </div>
+                          </article>
+                        ))}
+                      </section>
+                    )
+                  })}
+                </div>
               </div>
             )}
 
