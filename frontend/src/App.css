@@ -1865,18 +1865,22 @@ button:hover {
 
 @media (max-width: 1100px) {
   .app-shell {
-    flex-direction: column;
+    margin: 16px auto;
+    min-height: calc(100vh - 32px);
   }
 
   .sidebar {
-    width: auto;
-    border-right: none;
-    border-bottom: 1px solid rgba(255,255,255,0.08);
+    width: 190px;
+    flex-shrink: 0;
   }
 
   .content-grid,
   .bottom-grid {
     grid-template-columns: 1fr;
+  }
+
+  .content-grid-home {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .content-grid-home .schedule-panel,
@@ -1914,6 +1918,24 @@ button:hover {
 }
 
 @media (max-width: 720px) {
+  .app-shell {
+    width: 100%;
+    min-height: 100vh;
+    margin: 0;
+    border-radius: 0;
+  }
+
+  .sidebar {
+    width: 154px;
+    padding: 16px 10px 12px;
+    gap: 20px;
+  }
+
+  .main-panel {
+    min-width: 0;
+    padding: 14px 12px 16px;
+  }
+
   .routine-form {
     grid-template-columns: 1fr 1fr;
   }
@@ -2014,6 +2036,48 @@ button:hover {
 
   .recurring-panel-home .day-switcher {
     flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 400px) {
+  .sidebar {
+    width: 116px;
+    padding: 14px 8px;
+    gap: 18px;
+  }
+
+  .brand {
+    justify-content: center;
+  }
+
+  .brand > span {
+    display: none;
+  }
+
+  .nav-item {
+    padding: 10px 7px;
+    font-size: 0.78rem;
+    line-height: 1.25;
+    overflow-wrap: anywhere;
+  }
+
+  .user-box {
+    padding: 10px 4px;
+    gap: 8px;
+  }
+
+  .user-box > div:last-child {
+    min-width: 0;
+  }
+
+  .user-box strong {
+    font-size: 0.72rem;
+    overflow-wrap: anywhere;
+  }
+
+  .main-panel {
+    padding-right: 8px;
+    padding-left: 8px;
   }
 }
 
