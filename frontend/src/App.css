@@ -1514,6 +1514,12 @@
   font-size: 0.78rem;
 }
 
+.voice-input-status {
+  margin: 0;
+  color: #a9d7ff;
+  font-size: 0.78rem;
+}
+
 .quick-actions {
   display: flex;
   flex-wrap: wrap;
@@ -1550,6 +1556,36 @@
 
 .input-row input {
   flex: 1;
+  min-width: 0;
+}
+
+.voice-btn {
+  width: 42px;
+  flex: 0 0 42px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.06);
+  color: #dfeeff;
+  cursor: pointer;
+  font-size: 1.05rem;
+}
+
+.voice-btn.listening {
+  border-color: rgba(255, 105, 105, 0.65);
+  background: rgba(255, 105, 105, 0.18);
+  color: #ff9a9a;
+  animation: voice-pulse 1.2s ease-in-out infinite alternate;
+}
+
+.voice-btn:disabled {
+  cursor: wait;
+  opacity: 0.6;
+}
+
+@keyframes voice-pulse {
+  to {
+    box-shadow: 0 0 0 4px rgba(255, 105, 105, 0.12);
+  }
 }
 
 .send-btn {

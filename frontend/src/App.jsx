@@ -378,9 +378,13 @@ function App() {
   const [assistantMessages, setAssistantMessages] = useState(createInitialAssistantMessages)
   const chatBoxRef = useRef(null)
   const scheduleSaveQueueRef = useRef(Promise.resolve())
+  const voiceRecognitionRef = useRef(null)
+  const voiceBaseInputRef = useRef('')
   const [assistantInput, setAssistantInput] = useState('')
   const [assistantLoading, setAssistantLoading] = useState(false)
   const [assistantError, setAssistantError] = useState('')
+  const [voiceInputActive, setVoiceInputActive] = useState(false)
+  const [voiceInputError, setVoiceInputError] = useState('')
   const [onboardingOpen, setOnboardingOpen] = useState(false)
   const [eventDraft, setEventDraft] = useState(createEventDraft)
   const [scheduleEditorOpen, setScheduleEditorOpen] = useState(false)
@@ -464,12 +468,31 @@ function App() {
   const monthLabel = calendarMonth.toLocaleDateString('ru-RU', { month: 'long', year: 'numeric' })
   const activeTaskDraft = scheduleDraft
   const setActiveTaskDraft = setScheduleDraft
+  const assistantInputDisabled = assistantLoading
+    || scheduleOwner !== user.username
+    || settingsOwner !== user.username
+    || eventsOwner !== user.username
+    || plannedBlocksOwner !== user.username
 
   useEffect(() => {
     if (chatBoxRef.current) {
       chatBoxRef.current.scrollTop = chatBoxRef.current.scrollHeight
     }
   }, [assistantMessages, assistantLoading])
+
+  useEffect(() => {
+    if (page !== 'home' && voiceRecognitionRef.current) {
+      const recognition = voiceRecognitionRef.current
+      voiceRecognitionRef.current = null
+      recognition.stop()
+      setVoiceInputActive(false)
+    }
+  }, [page])
+
+  useEffect(() => () => {
+    voiceRecognitionRef.current?.abort()
+    voiceRecognitionRef.current = null
+  }, [])
 
   useEffect(() => {
     if (!calendarDayOpen) return
@@ -890,6 +913,13 @@ function App() {
     const prompt = text.trim()
     if (!prompt || assistantLoading) return
 
+    if (voiceRecognitionRef.current) {
+      const recognition = voiceRecognitionRef.current
+      voiceRecognitionRef.current = null
+      recognition.stop()
+      setVoiceInputActive(false)
+    }
+
     const userMessage = { role: 'user', content: prompt }
     const conversation = [...assistantMessages, userMessage]
     setAssistantMessages(conversation)
@@ -932,9 +962,83 @@ function App() {
 
   const handleStartNewChat = () => {
     if (assistantLoading) return
+    if (voiceRecognitionRef.current) {
+      const recognition = voiceRecognitionRef.current
+      voiceRecognitionRef.current = null
+      recognition.stop()
+      setVoiceInputActive(false)
+    }
     setAssistantMessages(createInitialAssistantMessages())
     setAssistantInput('')
     setAssistantError('')
+    setVoiceInputError('')
+  }
+
+  const handleToggleVoiceInput = () => {
+    if (voiceRecognitionRef.current) {
+      const recognition = voiceRecognitionRef.current
+      voiceRecognitionRef.current = null
+      recognition.stop()
+      setVoiceInputActive(false)
+      return
+    }
+
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition
+    if (!SpeechRecognition) {
+      setVoiceInputError('Голосовой ввод не поддерживается этим браузером. Попробуйте Chrome или Edge.')
+      return
+    }
+
+    try {
+      const recognition = new SpeechRecognition()
+      recognition.lang = 'ru-RU'
+      recognition.continuous = true
+      recognition.interimResults = true
+      voiceBaseInputRef.current = assistantInput.trimEnd()
+        ? `${assistantInput.trimEnd()} `
+        : ''
+      setVoiceInputError('')
+
+      recognition.onresult = (event) => {
+        if (voiceRecognitionRef.current !== recognition) return
+        let transcript = ''
+        for (let index = 0; index < event.results.length; index += 1) {
+          transcript += event.results[index][0].transcript
+        }
+        setAssistantInput(`${voiceBaseInputRef.current}${transcript}`.slice(0, 4000))
+      }
+
+      recognition.onerror = (event) => {
+        if (voiceRecognitionRef.current !== recognition) return
+        voiceRecognitionRef.current = null
+        setVoiceInputActive(false)
+        if (event.error === 'aborted') return
+
+        const errors = {
+          'not-allowed': 'Разрешите доступ к микрофону в настройках браузера.',
+          'service-not-allowed': 'Сервис распознавания речи недоступен. Попробуйте другой браузер.',
+          'audio-capture': 'Не удалось найти микрофон. Проверьте подключение устройства.',
+          network: 'Не удалось подключиться к сервису распознавания. Проверьте интернет.',
+          'no-speech': 'Речь не распознана. Попробуйте говорить громче и ближе к микрофону.',
+          'language-not-supported': 'Распознавание русского языка не поддерживается этим браузером.',
+        }
+        setVoiceInputError(errors[event.error] || 'Не удалось распознать речь. Попробуйте ещё раз.')
+      }
+
+      recognition.onend = () => {
+        if (voiceRecognitionRef.current !== recognition) return
+        voiceRecognitionRef.current = null
+        setVoiceInputActive(false)
+      }
+
+      voiceRecognitionRef.current = recognition
+      recognition.start()
+      setVoiceInputActive(true)
+    } catch {
+      voiceRecognitionRef.current = null
+      setVoiceInputActive(false)
+      setVoiceInputError('Не удалось запустить микрофон. Проверьте разрешение на его использование.')
+    }
   }
 
   const updateProposalStatus = (proposalId, status, error = '') => {
@@ -2079,6 +2183,8 @@ function App() {
             </div>
 
             {assistantError && <p className="schedule-error assistant-error" role="alert">{assistantError}</p>}
+            {voiceInputError && <p className="schedule-error assistant-error" role="alert">{voiceInputError}</p>}
+            {voiceInputActive && <p className="voice-input-status" role="status">Слушаю… Говорите по-русски — текст появится в поле сообщения.</p>}
             <form className="input-row" onSubmit={(event) => {
               event.preventDefault()
               void handleSendAssistantMessage()
@@ -2088,9 +2194,20 @@ function App() {
                 placeholder="Напишите сообщение..."
                 value={assistantInput}
                 maxLength={4000}
-                disabled={assistantLoading || scheduleOwner !== user.username || settingsOwner !== user.username || eventsOwner !== user.username || plannedBlocksOwner !== user.username}
+                disabled={assistantInputDisabled}
                 onChange={(event) => setAssistantInput(event.target.value)}
               />
+              <button
+                className={`voice-btn${voiceInputActive ? ' listening' : ''}`}
+                type="button"
+                aria-label={voiceInputActive ? 'Остановить голосовой ввод' : 'Начать голосовой ввод'}
+                aria-pressed={voiceInputActive}
+                title={voiceInputActive ? 'Остановить голосовой ввод' : 'Голосовой ввод на русском языке'}
+                disabled={assistantInputDisabled}
+                onClick={handleToggleVoiceInput}
+              >
+                🎙
+              </button>
               <button className="send-btn" type="submit" disabled={assistantLoading || !assistantInput.trim()}>➤</button>
             </form>
           </aside>}
