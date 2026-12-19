@@ -647,22 +647,95 @@
 }
 
 .push-settings {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 12px;
-  margin-top: 20px;
-  padding: 16px;
+  margin: 0;
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 14px;
   background: rgba(255, 255, 255, 0.025);
 }
 
-.push-settings h3 {
-  margin: 0;
+.push-settings summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px;
   color: #edf4ff;
   font-size: 0.95rem;
+  font-weight: 700;
+  cursor: pointer;
+  list-style-position: inside;
+}
+
+.push-settings summary span:last-child {
+  color: #9aaac5;
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.push-settings summary .push-enabled {
+  color: #92e8bd !important;
+}
+
+.push-settings-content {
+  display: grid;
+  gap: 16px;
+  padding: 0 16px 16px;
+}
+
+.push-settings-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.push-settings-status p {
+  flex: 1;
+  min-width: 220px;
+}
+
+.push-settings-status button {
+  flex-shrink: 0;
+}
+
+.reminder-options {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 12px;
+}
+
+.reminder-options legend {
+  padding: 0 5px;
+  color: #cbd8ee;
+  font-size: 0.86rem;
+  font-weight: 600;
+}
+
+.reminder-options-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 18px;
+}
+
+.settings-form .reminder-option {
+  display: inline-flex;
+  flex: 0 0 auto;
+  flex-direction: row;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.82rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.settings-form .reminder-option input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
 }
 
 .push-settings p {
@@ -673,7 +746,7 @@
 }
 
 .push-settings .schedule-error {
-  flex-basis: 100%;
+  margin: 0;
 }
 
 .in-app-reminder {

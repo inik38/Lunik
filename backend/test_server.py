@@ -1332,6 +1332,78 @@ class PushReminderDeliveryTests(unittest.TestCase):
             ).fetchone()
         self.assertEqual(delivery["status"], "sent")
 
+    def test_due_push_sends_each_selected_interval_once(self) -> None:
+        task = ScheduleTask(
+            id=6,
+            title="Повторить материал",
+            duration="30 мин",
+            deadline="Ср",
+            deadline_date=date(2026, 12, 16),
+            start_time="12:00",
+            done=False,
+        )
+        save_settings(
+            UserSettings(
+                timezone="UTC",
+                preferred_study_time="any",
+                schedule_flexibility="medium",
+                preferred_workload="medium",
+                planning_notes="",
+                reminder_minutes_before_list=[30, 15, 5],
+            ),
+            {"id": 1},
+        )
+        server.save_schedule(server.ScheduleUpdate(tasks=[task]), {"id": 1})
+
+        class FixedDateTime(datetime):
+            current = datetime(2026, 12, 16, 11, 30)
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current.replace(tzinfo=tz) if tz else cls.current
+
+        with (
+            patch("server.VAPID_PRIVATE_KEY", "private-key"),
+            patch("server.VAPID_PUBLIC_KEY", "public-key"),
+            patch("server.VAPID_SUBJECT", "mailto:test@example.test"),
+            patch("server.datetime", FixedDateTime),
+            patch("server.webpush") as send_push,
+        ):
+            for moment in (
+                datetime(2026, 12, 16, 11, 30),
+                datetime(2026, 12, 16, 11, 45),
+                datetime(2026, 12, 16, 11, 55),
+                datetime(2026, 12, 16, 11, 55),
+            ):
+                FixedDateTime.current = moment
+                server._send_due_reminders()
+
+        self.assertEqual(send_push.call_count, 3)
+        with database_connection() as connection:
+            deliveries = connection.execute(
+                "SELECT reminder_key, status FROM reminder_deliveries WHERE user_id = 1"
+            ).fetchall()
+        self.assertEqual(len(deliveries), 3)
+        self.assertEqual({delivery["status"] for delivery in deliveries}, {"sent"})
+
+    def test_user_settings_round_trip_multiple_reminder_intervals(self) -> None:
+        user = {"id": 1}
+        save_settings(
+            UserSettings(
+                timezone="UTC",
+                preferred_study_time="any",
+                schedule_flexibility="medium",
+                preferred_workload="medium",
+                planning_notes="",
+                reminder_minutes_before_list=[30, 15, 30, 5],
+            ),
+            user,
+        )
+
+        saved = get_settings(user)["settings"]
+        self.assertEqual(saved["reminder_minutes_before_list"], [5, 15, 30])
+        self.assertEqual(saved["reminder_minutes_before"], 5)
+
     def test_subscription_saves_timezone_with_push_preferences(self) -> None:
         subscription = PushSubscriptionInput(
             endpoint="https://fcm.googleapis.com/device-2",

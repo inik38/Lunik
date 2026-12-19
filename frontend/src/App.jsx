@@ -234,6 +234,7 @@ const createDefaultSettings = () => ({
   planning_notes: '',
   theme: 'dark',
   reminder_minutes_before: 15,
+  reminder_minutes_before_list: [15],
   quiet_hours_start: '22:00',
   quiet_hours_end: '08:00',
 })
@@ -731,6 +732,8 @@ function App() {
         setSettings({
           ...data.settings,
           timezone: data.initialized ? data.settings.timezone : createDefaultSettings().timezone,
+          reminder_minutes_before_list: data.settings.reminder_minutes_before_list
+            || [data.settings.reminder_minutes_before || 15],
         })
         setSettingsOwner(user.username)
         setSettingsStatus('saved')
@@ -1867,34 +1870,95 @@ function App() {
               </span>
             </div>
             {settingsError && <p className="schedule-error" role="alert">{settingsError}</p>}
-            <section className="push-settings">
-              <div>
-                <h3>Push-напоминания</h3>
-                <p>
-                  {pushStatus.subscribed && pushStatus.permissionGranted
-                    ? 'Уведомления включены для этого аккаунта.'
-                    : pushStatus.subscribed
-                      ? 'Разрешение браузера отключено. Включи его в настройках браузера или отключи push-подписку здесь.'
-                    : pushStatus.configured
-                      ? 'Разрешите уведомления в браузере, чтобы получать их даже с закрытой вкладкой.'
-                      : 'Чтобы включить уведомления, администратору нужно настроить VAPID-ключи на сервере.'}
-                </p>
-              </div>
-              <button
-                className={pushStatus.subscribed ? 'ghost-btn' : 'primary-btn'}
-                type="button"
-                disabled={pushStatus.loading || !pushStatus.configured}
-                onClick={() => void (pushStatus.subscribed ? handleDisablePush() : handleEnablePush())}
-              >
-                {pushStatus.loading
-                  ? 'Проверяем…'
-                  : pushStatus.subscribed
-                    ? 'Отключить уведомления'
-                    : 'Включить уведомления'}
-              </button>
-              {pushStatus.error && <p className="schedule-error" role="alert">{pushStatus.error}</p>}
-            </section>
             <form className="settings-form" onSubmit={handleSaveSettings}>
+              <details className="push-settings">
+                <summary>
+                  <span>Push-уведомления</span>
+                  <span className={pushStatus.subscribed && pushStatus.permissionGranted ? 'push-enabled' : ''}>
+                    {pushStatus.subscribed && pushStatus.permissionGranted ? 'Включены' : 'Настроить'}
+                  </span>
+                </summary>
+                <div className="push-settings-content">
+                  <div className="push-settings-status">
+                    <p>
+                      {pushStatus.subscribed && pushStatus.permissionGranted
+                        ? 'Уведомления включены для этого аккаунта и останутся включёнными, пока вы их не отключите.'
+                        : pushStatus.subscribed
+                          ? 'Разрешение браузера отключено. Включите его в настройках браузера или отключите push-подписку здесь.'
+                          : pushStatus.configured
+                            ? 'Разрешите уведомления один раз, чтобы получать их и с закрытой вкладкой.'
+                            : 'Чтобы включить уведомления, администратору нужно настроить VAPID-ключи на сервере.'}
+                    </p>
+                    <button
+                      className={pushStatus.subscribed ? 'ghost-btn' : 'primary-btn'}
+                      type="button"
+                      disabled={pushStatus.loading || !pushStatus.configured}
+                      onClick={() => void (pushStatus.subscribed ? handleDisablePush() : handleEnablePush())}
+                    >
+                      {pushStatus.loading
+                        ? 'Проверяем…'
+                        : pushStatus.subscribed
+                          ? 'Отключить уведомления'
+                          : 'Включить уведомления'}
+                    </button>
+                  </div>
+                  {pushStatus.error && <p className="schedule-error" role="alert">{pushStatus.error}</p>}
+                  <fieldset className="reminder-options">
+                    <legend>Напоминать о задаче</legend>
+                    <div className="reminder-options-list">
+                      {[5, 10, 15, 30, 60].map((minutes) => {
+                        const selected = settings.reminder_minutes_before_list.includes(minutes)
+                        return (
+                          <label className="reminder-option" key={minutes}>
+                            <input
+                              type="checkbox"
+                              checked={selected}
+                              disabled={selected && settings.reminder_minutes_before_list.length === 1}
+                              onChange={(event) => setSettings((current) => {
+                                const reminders = event.target.checked
+                                  ? [...current.reminder_minutes_before_list, minutes]
+                                  : current.reminder_minutes_before_list.filter((value) => value !== minutes)
+                                const sortedReminders = reminders.sort((a, b) => a - b)
+                                return {
+                                  ...current,
+                                  reminder_minutes_before: sortedReminders[0],
+                                  reminder_minutes_before_list: sortedReminders,
+                                }
+                              })}
+                            />
+                            {minutes === 60 ? 'За 1 час' : `За ${minutes} минут`}
+                          </label>
+                        )
+                      })}
+                    </div>
+                    <small>Можно выбрать несколько интервалов. Если время задачи не указано, напомним в 09:00 в день дедлайна.</small>
+                  </fieldset>
+                  <div className="settings-row">
+                    <label>
+                      Начало тихих часов
+                      <input
+                        type="time"
+                        value={settings.quiet_hours_start}
+                        onChange={(event) => setSettings((current) => ({
+                          ...current,
+                          quiet_hours_start: event.target.value,
+                        }))}
+                      />
+                    </label>
+                    <label>
+                      Конец тихих часов
+                      <input
+                        type="time"
+                        value={settings.quiet_hours_end}
+                        onChange={(event) => setSettings((current) => ({
+                          ...current,
+                          quiet_hours_end: event.target.value,
+                        }))}
+                      />
+                    </label>
+                  </div>
+                </div>
+              </details>
               <label>
                 Цветовая тема
                 <select
@@ -1954,49 +2018,6 @@ function App() {
                   <option value="high">Высокая — можно свободно менять время задач</option>
                 </select>
               </label>
-
-              <label>
-                Напоминать о задаче
-                <select
-                  value={settings.reminder_minutes_before}
-                  onChange={(event) => setSettings((current) => ({
-                    ...current,
-                    reminder_minutes_before: Number(event.target.value),
-                  }))}
-                >
-                  <option value="5">За 5 минут</option>
-                  <option value="10">За 10 минут</option>
-                  <option value="15">За 15 минут</option>
-                  <option value="30">За 30 минут</option>
-                  <option value="60">За 1 час</option>
-                </select>
-                <small>Если время задачи не указано, напомним в 09:00 в день дедлайна.</small>
-              </label>
-
-              <div className="settings-row">
-                <label>
-                  Начало тихих часов
-                  <input
-                    type="time"
-                    value={settings.quiet_hours_start}
-                    onChange={(event) => setSettings((current) => ({
-                      ...current,
-                      quiet_hours_start: event.target.value,
-                    }))}
-                  />
-                </label>
-                <label>
-                  Конец тихих часов
-                  <input
-                    type="time"
-                    value={settings.quiet_hours_end}
-                    onChange={(event) => setSettings((current) => ({
-                      ...current,
-                      quiet_hours_end: event.target.value,
-                    }))}
-                  />
-                </label>
-              </div>
 
               <label>
                 Пожелания к планированию

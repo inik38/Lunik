@@ -236,8 +236,18 @@ class UserSettings(BaseModel):
     planning_notes: str = Field(max_length=1000)
     theme: Literal["dark", "light"] = "dark"
     reminder_minutes_before: Literal[5, 10, 15, 30, 60] = 15
+    reminder_minutes_before_list: list[Literal[5, 10, 15, 30, 60]] = Field(
+        default_factory=lambda: [15],
+        min_length=1,
+        max_length=5,
+    )
     quiet_hours_start: str = Field(default="22:00", pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
     quiet_hours_end: str = Field(default="08:00", pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+    @field_validator("reminder_minutes_before_list")
+    @classmethod
+    def normalize_reminder_minutes(cls, values: list[int]) -> list[int]:
+        return sorted(set(values))
 
     @field_validator("timezone")
     @classmethod
@@ -692,6 +702,7 @@ def initialize_database() -> None:
                 planning_notes TEXT NOT NULL,
                 theme TEXT NOT NULL DEFAULT 'dark',
                 reminder_minutes_before INTEGER NOT NULL DEFAULT 15,
+                reminder_minutes_before_list TEXT NOT NULL DEFAULT '[15]',
                 quiet_hours_start TEXT NOT NULL DEFAULT '22:00',
                 quiet_hours_end TEXT NOT NULL DEFAULT '08:00',
                 updated_at REAL NOT NULL
@@ -780,12 +791,20 @@ def initialize_database() -> None:
             "ALTER TABLE user_settings ADD COLUMN schedule_flexibility TEXT NOT NULL DEFAULT 'medium'",
             "ALTER TABLE user_settings ADD COLUMN theme TEXT NOT NULL DEFAULT 'dark'",
             "ALTER TABLE user_settings ADD COLUMN reminder_minutes_before INTEGER NOT NULL DEFAULT 15",
+            "ALTER TABLE user_settings ADD COLUMN reminder_minutes_before_list TEXT NOT NULL DEFAULT '[15]'",
             "ALTER TABLE user_settings ADD COLUMN quiet_hours_start TEXT NOT NULL DEFAULT '22:00'",
             "ALTER TABLE user_settings ADD COLUMN quiet_hours_end TEXT NOT NULL DEFAULT '08:00'",
         ):
             column = statement.split(" ADD COLUMN ", 1)[1].split(" ", 1)[0]
             if column not in settings_columns:
                 connection.execute(statement)
+                if column == "reminder_minutes_before_list":
+                    connection.execute(
+                        """
+                        UPDATE user_settings
+                        SET reminder_minutes_before_list = '[' || reminder_minutes_before || ']'
+                        """
+                    )
         planned_block_columns = {
             row["name"] for row in connection.execute("PRAGMA table_info(planned_blocks)").fetchall()
         }
@@ -948,7 +967,8 @@ def get_settings(user: Annotated[sqlite3.Row, Depends(current_user)]) -> dict[st
             """
             SELECT timezone, preferred_study_time,
                    schedule_flexibility, preferred_workload, planning_notes, theme,
-                   reminder_minutes_before, quiet_hours_start, quiet_hours_end
+                   reminder_minutes_before, reminder_minutes_before_list,
+                   quiet_hours_start, quiet_hours_end
             FROM user_settings WHERE user_id = ?
             """,
             (user["id"],),
@@ -964,12 +984,17 @@ def get_settings(user: Annotated[sqlite3.Row, Depends(current_user)]) -> dict[st
                 "planning_notes": "",
                 "theme": "dark",
                 "reminder_minutes_before": 15,
+                "reminder_minutes_before_list": [15],
                 "quiet_hours_start": "22:00",
                 "quiet_hours_end": "08:00",
             },
             "initialized": False,
         }
-    return {"settings": dict(settings), "initialized": True}
+    settings_data = dict(settings)
+    settings_data["reminder_minutes_before_list"] = json.loads(
+        settings_data["reminder_minutes_before_list"]
+    )
+    return {"settings": settings_data, "initialized": True}
 
 
 @app.put("/api/settings")
@@ -981,17 +1006,26 @@ def save_settings(
     with connect_db() as connection:
         theme = settings.theme
         reminder_minutes_before = settings.reminder_minutes_before
+        if "reminder_minutes_before_list" in settings.model_fields_set:
+            reminder_minutes_before_list = settings.reminder_minutes_before_list
+            reminder_minutes_before = reminder_minutes_before_list[0]
+        elif "reminder_minutes_before" in settings.model_fields_set:
+            reminder_minutes_before_list = [reminder_minutes_before]
+        else:
+            reminder_minutes_before_list = settings.reminder_minutes_before_list
         quiet_hours_start = settings.quiet_hours_start
         quiet_hours_end = settings.quiet_hours_end
         if not {
             "theme",
             "reminder_minutes_before",
+            "reminder_minutes_before_list",
             "quiet_hours_start",
             "quiet_hours_end",
         }.issubset(settings.model_fields_set):
             existing_settings = connection.execute(
                 """
-                SELECT theme, reminder_minutes_before, quiet_hours_start, quiet_hours_end
+                SELECT theme, reminder_minutes_before, reminder_minutes_before_list,
+                       quiet_hours_start, quiet_hours_end
                 FROM user_settings WHERE user_id = ?
                 """,
                 (user["id"],),
@@ -999,8 +1033,14 @@ def save_settings(
             if existing_settings is not None:
                 if "theme" not in settings.model_fields_set:
                     theme = existing_settings["theme"]
-                if "reminder_minutes_before" not in settings.model_fields_set:
+                if (
+                    "reminder_minutes_before_list" not in settings.model_fields_set
+                    and "reminder_minutes_before" not in settings.model_fields_set
+                ):
                     reminder_minutes_before = existing_settings["reminder_minutes_before"]
+                    reminder_minutes_before_list = json.loads(
+                        existing_settings["reminder_minutes_before_list"]
+                    )
                 if "quiet_hours_start" not in settings.model_fields_set:
                     quiet_hours_start = existing_settings["quiet_hours_start"]
                 if "quiet_hours_end" not in settings.model_fields_set:
@@ -1012,8 +1052,9 @@ def save_settings(
                 user_id, timezone, sleep_start, sleep_end, focus_block_minutes,
                 break_minutes, preferred_workload, planning_notes,
                 preferred_study_time, schedule_flexibility, theme,
-                reminder_minutes_before, quiet_hours_start, quiet_hours_end, updated_at
-            ) VALUES (?, ?, '22:30', '07:00', 45, 10, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                reminder_minutes_before, reminder_minutes_before_list,
+                quiet_hours_start, quiet_hours_end, updated_at
+            ) VALUES (?, ?, '22:30', '07:00', 45, 10, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 timezone = excluded.timezone,
                 preferred_workload = excluded.preferred_workload,
@@ -1022,6 +1063,7 @@ def save_settings(
                 schedule_flexibility = excluded.schedule_flexibility,
                 theme = excluded.theme,
                 reminder_minutes_before = excluded.reminder_minutes_before,
+                reminder_minutes_before_list = excluded.reminder_minutes_before_list,
                 quiet_hours_start = excluded.quiet_hours_start,
                 quiet_hours_end = excluded.quiet_hours_end,
                 updated_at = excluded.updated_at
@@ -1035,6 +1077,7 @@ def save_settings(
                 settings.schedule_flexibility,
                 theme,
                 reminder_minutes_before,
+                json.dumps(reminder_minutes_before_list),
                 quiet_hours_start,
                 quiet_hours_end,
                 updated_at,
@@ -1134,17 +1177,16 @@ def get_due_reminders(
         return {"reminders": []}
 
     reminders = []
+    reminder_minutes = settings["reminder_minutes_before_list"]
     for task in _get_user_schedule_tasks(user["id"]):
-        reminder_key = _due_reminder_key(
-            task,
-            local_now,
-            int(settings["reminder_minutes_before"]),
-        )
-        if reminder_key is not None:
-            reminders.append({
-                "key": f"{task.id}:{reminder_key}",
-                "task": task.model_dump(mode="json"),
-            })
+        task_reminder_minutes = reminder_minutes if task.start_time else reminder_minutes[:1]
+        for minutes in task_reminder_minutes:
+            reminder_key = _due_reminder_key(task, local_now, int(minutes))
+            if reminder_key is not None:
+                reminders.append({
+                    "key": f"{task.id}:{reminder_key}",
+                    "task": task.model_dump(mode="json"),
+                })
     return {"reminders": reminders}
 
 
@@ -1754,6 +1796,7 @@ def _send_due_reminders() -> None:
                    push_subscriptions.endpoint, push_subscriptions.p256dh,
                    push_subscriptions.auth, user_schedule.tasks_json,
                    user_settings.timezone, user_settings.reminder_minutes_before,
+                   user_settings.reminder_minutes_before_list,
                    user_settings.quiet_hours_start, user_settings.quiet_hours_end
             FROM push_subscriptions
             JOIN user_schedule ON user_schedule.user_id = push_subscriptions.user_id
@@ -1770,7 +1813,9 @@ def _send_due_reminders() -> None:
                 ScheduleTask.model_validate(task)
                 for task in json.loads(subscription["tasks_json"])
             ]
-            reminder_minutes = subscription["reminder_minutes_before"] or 15
+            reminder_minutes = json.loads(
+                subscription["reminder_minutes_before_list"] or "[]"
+            ) or [subscription["reminder_minutes_before"] or 15]
             quiet_start = subscription["quiet_hours_start"] or "22:00"
             quiet_end = subscription["quiet_hours_end"] or "08:00"
             if _is_quiet_time(local_now, quiet_start, quiet_end):
@@ -1784,118 +1829,120 @@ def _send_due_reminders() -> None:
             continue
 
         for task in tasks:
-            reminder_key = _due_reminder_key(task, local_now, reminder_minutes)
-            if reminder_key is None:
-                continue
+            task_reminder_minutes = reminder_minutes if task.start_time else reminder_minutes[:1]
+            for minutes in task_reminder_minutes:
+                reminder_key = _due_reminder_key(task, local_now, int(minutes))
+                if reminder_key is None:
+                    continue
 
-            claimed_at = time.time()
-            with connect_db() as connection:
-                inserted = connection.execute(
-                    """
-                    INSERT OR IGNORE INTO reminder_deliveries
-                        (user_id, task_id, reminder_key, subscription_id, status, updated_at)
-                    VALUES (?, ?, ?, ?, 'sending', ?)
-                    """,
-                    (
-                        subscription["user_id"],
-                        task.id,
-                        reminder_key,
-                        subscription["subscription_id"],
-                        claimed_at,
-                    ),
-                )
-                if inserted.rowcount == 0:
-                    reclaimed = connection.execute(
+                claimed_at = time.time()
+                with connect_db() as connection:
+                    inserted = connection.execute(
                         """
-                        UPDATE reminder_deliveries
-                        SET status = 'sending', updated_at = ?
-                        WHERE user_id = ? AND task_id = ? AND reminder_key = ?
-                          AND subscription_id = ? AND status IN ('sending', 'failed')
-                          AND updated_at < ?
+                        INSERT OR IGNORE INTO reminder_deliveries
+                            (user_id, task_id, reminder_key, subscription_id, status, updated_at)
+                        VALUES (?, ?, ?, ?, 'sending', ?)
                         """,
                         (
-                            claimed_at,
                             subscription["user_id"],
                             task.id,
                             reminder_key,
                             subscription["subscription_id"],
-                            claimed_at - 300,
+                            claimed_at,
                         ),
                     )
-                    if reclaimed.rowcount == 0:
-                        continue
-
-            payload = json.dumps(
-                {
-                    "title": "Напоминание о задаче",
-                    "body": task.title,
-                    "taskId": task.id,
-                    "url": f"/?rescheduleTask={task.id}",
-                },
-                ensure_ascii=False,
-            )
-            try:
-                webpush(
-                    subscription_info={
-                        "endpoint": subscription["endpoint"],
-                        "keys": {
-                            "p256dh": subscription["p256dh"],
-                            "auth": subscription["auth"],
-                        },
-                    },
-                    data=payload,
-                    vapid_private_key=VAPID_PRIVATE_KEY,
-                    vapid_claims={"sub": VAPID_SUBJECT},
-                    ttl=3600,
-                    timeout=10,
-                )
-            except (WebPushException, OSError, ValueError, TypeError) as error:
-                response = error.response if isinstance(error, WebPushException) else None
-                if response is not None and response.status_code in {404, 410}:
-                    with connect_db() as connection:
-                        connection.execute(
-                            "DELETE FROM push_subscriptions WHERE subscription_id = ?",
-                            (subscription["subscription_id"],),
-                        )
-                else:
-                    with connect_db() as connection:
-                        connection.execute(
+                    if inserted.rowcount == 0:
+                        reclaimed = connection.execute(
                             """
                             UPDATE reminder_deliveries
-                            SET status = 'failed', updated_at = ?
+                            SET status = 'sending', updated_at = ?
                             WHERE user_id = ? AND task_id = ? AND reminder_key = ?
-                              AND subscription_id = ?
+                              AND subscription_id = ? AND status IN ('sending', 'failed')
+                              AND updated_at < ?
                             """,
                             (
-                                time.time(),
+                                claimed_at,
                                 subscription["user_id"],
                                 task.id,
                                 reminder_key,
                                 subscription["subscription_id"],
+                                claimed_at - 300,
                             ),
                         )
-                    logger.warning(
-                        "Push delivery failed for user %s (status %s)",
-                        subscription["user_id"],
-                        response.status_code if response is not None else "unknown",
-                    )
-                continue
+                        if reclaimed.rowcount == 0:
+                            continue
 
-            with connect_db() as connection:
-                connection.execute(
-                    """
-                    UPDATE reminder_deliveries SET status = 'sent', updated_at = ?
-                    WHERE user_id = ? AND task_id = ? AND reminder_key = ?
-                      AND subscription_id = ?
-                    """,
-                    (
-                        time.time(),
-                        subscription["user_id"],
-                        task.id,
-                        reminder_key,
-                        subscription["subscription_id"],
-                    ),
+                payload = json.dumps(
+                    {
+                        "title": "Напоминание о задаче",
+                        "body": task.title,
+                        "taskId": task.id,
+                        "url": f"/?rescheduleTask={task.id}",
+                    },
+                    ensure_ascii=False,
                 )
+                try:
+                    webpush(
+                        subscription_info={
+                            "endpoint": subscription["endpoint"],
+                            "keys": {
+                                "p256dh": subscription["p256dh"],
+                                "auth": subscription["auth"],
+                            },
+                        },
+                        data=payload,
+                        vapid_private_key=VAPID_PRIVATE_KEY,
+                        vapid_claims={"sub": VAPID_SUBJECT},
+                        ttl=3600,
+                        timeout=10,
+                    )
+                except (WebPushException, OSError, ValueError, TypeError) as error:
+                    response = error.response if isinstance(error, WebPushException) else None
+                    if response is not None and response.status_code in {404, 410}:
+                        with connect_db() as connection:
+                            connection.execute(
+                                "DELETE FROM push_subscriptions WHERE subscription_id = ?",
+                                (subscription["subscription_id"],),
+                            )
+                    else:
+                        with connect_db() as connection:
+                            connection.execute(
+                                """
+                                UPDATE reminder_deliveries
+                                SET status = 'failed', updated_at = ?
+                                WHERE user_id = ? AND task_id = ? AND reminder_key = ?
+                                  AND subscription_id = ?
+                                """,
+                                (
+                                    time.time(),
+                                    subscription["user_id"],
+                                    task.id,
+                                    reminder_key,
+                                    subscription["subscription_id"],
+                                ),
+                            )
+                        logger.warning(
+                            "Push delivery failed for user %s (status %s)",
+                            subscription["user_id"],
+                            response.status_code if response is not None else "unknown",
+                        )
+                    continue
+
+                with connect_db() as connection:
+                    connection.execute(
+                        """
+                        UPDATE reminder_deliveries SET status = 'sent', updated_at = ?
+                        WHERE user_id = ? AND task_id = ? AND reminder_key = ?
+                          AND subscription_id = ?
+                        """,
+                        (
+                            time.time(),
+                            subscription["user_id"],
+                            task.id,
+                            reminder_key,
+                            subscription["subscription_id"],
+                        ),
+                    )
 
 
 async def _reminder_dispatch_loop() -> None:
