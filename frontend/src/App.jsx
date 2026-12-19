@@ -386,12 +386,13 @@ function App() {
   const [assistantMessages, setAssistantMessages] = useState(createInitialAssistantMessages)
   const chatBoxRef = useRef(null)
   const scheduleSaveQueueRef = useRef(Promise.resolve())
-  const voiceRecognitionRef = useRef(null)
-  const voiceBaseInputRef = useRef('')
+  const voiceRecorderRef = useRef(null)
+  const voiceRequestIdRef = useRef(0)
   const [assistantInput, setAssistantInput] = useState('')
   const [assistantLoading, setAssistantLoading] = useState(false)
   const [assistantError, setAssistantError] = useState('')
   const [voiceInputActive, setVoiceInputActive] = useState(false)
+  const [voiceInputProcessing, setVoiceInputProcessing] = useState(false)
   const [voiceInputError, setVoiceInputError] = useState('')
   const [onboardingOpen, setOnboardingOpen] = useState(false)
   const [eventDraft, setEventDraft] = useState(createEventDraft)
@@ -483,24 +484,33 @@ function App() {
     || eventsOwner !== user.username
     || plannedBlocksOwner !== user.username
 
+  function stopVoiceInput(shouldTranscribe = true, updateState = true) {
+    const recording = voiceRecorderRef.current
+    if (!shouldTranscribe) {
+      voiceRequestIdRef.current += 1
+      if (updateState) setVoiceInputProcessing(false)
+    }
+    if (!recording) return
+
+    recording.shouldTranscribe = shouldTranscribe
+    voiceRecorderRef.current = null
+    recording.recorder.stop()
+    recording.stream.getTracks().forEach((track) => track.stop())
+  }
+
+  const changePage = (nextPage) => {
+    stopVoiceInput(false)
+    setPage(nextPage)
+  }
+
   useEffect(() => {
     if (chatBoxRef.current) {
       chatBoxRef.current.scrollTop = chatBoxRef.current.scrollHeight
     }
   }, [assistantMessages, assistantLoading])
 
-  useEffect(() => {
-    if (page !== 'home' && voiceRecognitionRef.current) {
-      const recognition = voiceRecognitionRef.current
-      voiceRecognitionRef.current = null
-      recognition.stop()
-      setVoiceInputActive(false)
-    }
-  }, [page])
-
   useEffect(() => () => {
-    voiceRecognitionRef.current?.abort()
-    voiceRecognitionRef.current = null
+    stopVoiceInput(false, false)
   }, [])
 
   useEffect(() => {
@@ -922,12 +932,7 @@ function App() {
     const prompt = text.trim()
     if (!prompt || assistantLoading) return
 
-    if (voiceRecognitionRef.current) {
-      const recognition = voiceRecognitionRef.current
-      voiceRecognitionRef.current = null
-      recognition.stop()
-      setVoiceInputActive(false)
-    }
+    stopVoiceInput(false)
 
     const userMessage = { role: 'user', content: prompt }
     const conversation = [...assistantMessages, userMessage]
@@ -971,82 +976,103 @@ function App() {
 
   const handleStartNewChat = () => {
     if (assistantLoading) return
-    if (voiceRecognitionRef.current) {
-      const recognition = voiceRecognitionRef.current
-      voiceRecognitionRef.current = null
-      recognition.stop()
-      setVoiceInputActive(false)
-    }
+    stopVoiceInput(false)
     setAssistantMessages(createInitialAssistantMessages())
     setAssistantInput('')
     setAssistantError('')
     setVoiceInputError('')
   }
 
-  const handleToggleVoiceInput = () => {
-    if (voiceRecognitionRef.current) {
-      const recognition = voiceRecognitionRef.current
-      voiceRecognitionRef.current = null
-      recognition.stop()
-      setVoiceInputActive(false)
+  const handleToggleVoiceInput = async () => {
+    if (voiceRecorderRef.current) {
+      stopVoiceInput()
       return
     }
 
-    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition
-    if (!SpeechRecognition) {
-      setVoiceInputError('Голосовой ввод не поддерживается этим браузером. Попробуйте Chrome или Edge.')
+    if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+      setVoiceInputError('Голосовой ввод не поддерживается этим браузером. Попробуйте актуальную версию Chrome или Edge.')
       return
     }
 
+    let stream
     try {
-      const recognition = new SpeechRecognition()
-      recognition.lang = 'ru-RU'
-      recognition.continuous = true
-      recognition.interimResults = true
-      voiceBaseInputRef.current = assistantInput.trimEnd()
-        ? `${assistantInput.trimEnd()} `
-        : ''
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      const mimeType = ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus', 'audio/mp4']
+        .find((type) => typeof MediaRecorder.isTypeSupported === 'function' && MediaRecorder.isTypeSupported(type))
+      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined)
+      const recording = {
+        recorder,
+        stream,
+        chunks: [],
+        baseInput: assistantInput.trimEnd() ? `${assistantInput.trimEnd()} ` : '',
+        requestId: ++voiceRequestIdRef.current,
+        shouldTranscribe: true,
+      }
+
+      recorder.ondataavailable = (event) => {
+        if (event.data.size) recording.chunks.push(event.data)
+      }
+      recorder.onerror = () => {
+        if (voiceRecorderRef.current !== recording) return
+        recording.shouldTranscribe = false
+        voiceRecorderRef.current = null
+        stream.getTracks().forEach((track) => track.stop())
+        setVoiceInputActive(false)
+        setVoiceInputError('Не удалось записать звук. Проверьте микрофон и попробуйте ещё раз.')
+      }
+      recorder.onstop = async () => {
+        if (!voiceRecorderRef.current) setVoiceInputActive(false)
+        if (!recording.shouldTranscribe) return
+        if (!recording.chunks.length) {
+          setVoiceInputError('Запись пустая. Попробуйте ещё раз.')
+          return
+        }
+        const blob = new Blob(recording.chunks, { type: recorder.mimeType || recording.chunks[0].type })
+        if (!blob.size) {
+          setVoiceInputError('Запись пустая. Попробуйте ещё раз.')
+          return
+        }
+
+        setVoiceInputProcessing(true)
+        try {
+          const response = await fetch('/api/assistant/transcribe', {
+            method: 'POST',
+            headers: { 'Content-Type': blob.type || 'audio/webm' },
+            credentials: 'include',
+            body: blob,
+          })
+          const data = await response.json()
+          if (!response.ok) {
+            const detail = typeof data.detail === 'string' ? data.detail : 'Не удалось распознать речь.'
+            throw new Error(detail)
+          }
+          if (recording.requestId !== voiceRequestIdRef.current) return
+          const transcript = typeof data.text === 'string' ? data.text.trim() : ''
+          if (!transcript) throw new Error('В записи не удалось распознать речь.')
+          setAssistantInput(`${recording.baseInput}${transcript}`.slice(0, 4000))
+          setVoiceInputError('')
+        } catch (error) {
+          if (recording.requestId === voiceRequestIdRef.current) {
+            setVoiceInputError(error.message || 'Не удалось распознать речь. Попробуйте ещё раз.')
+          }
+        } finally {
+          if (recording.requestId === voiceRequestIdRef.current) setVoiceInputProcessing(false)
+        }
+      }
+
+      voiceRecorderRef.current = recording
       setVoiceInputError('')
-
-      recognition.onresult = (event) => {
-        if (voiceRecognitionRef.current !== recognition) return
-        let transcript = ''
-        for (let index = 0; index < event.results.length; index += 1) {
-          transcript += event.results[index][0].transcript
-        }
-        setAssistantInput(`${voiceBaseInputRef.current}${transcript}`.slice(0, 4000))
-      }
-
-      recognition.onerror = (event) => {
-        if (voiceRecognitionRef.current !== recognition) return
-        voiceRecognitionRef.current = null
-        setVoiceInputActive(false)
-        if (event.error === 'aborted') return
-
-        const errors = {
-          'not-allowed': 'Разрешите доступ к микрофону в настройках браузера.',
-          'service-not-allowed': 'Сервис распознавания речи недоступен. Попробуйте другой браузер.',
-          'audio-capture': 'Не удалось найти микрофон. Проверьте подключение устройства.',
-          network: 'Не удалось подключиться к сервису распознавания. Проверьте интернет.',
-          'no-speech': 'Речь не распознана. Попробуйте говорить громче и ближе к микрофону.',
-          'language-not-supported': 'Распознавание русского языка не поддерживается этим браузером.',
-        }
-        setVoiceInputError(errors[event.error] || 'Не удалось распознать речь. Попробуйте ещё раз.')
-      }
-
-      recognition.onend = () => {
-        if (voiceRecognitionRef.current !== recognition) return
-        voiceRecognitionRef.current = null
-        setVoiceInputActive(false)
-      }
-
-      voiceRecognitionRef.current = recognition
-      recognition.start()
+      recorder.start()
       setVoiceInputActive(true)
-    } catch {
-      voiceRecognitionRef.current = null
+    } catch (error) {
+      voiceRecorderRef.current = null
+      stream?.getTracks().forEach((track) => track.stop())
       setVoiceInputActive(false)
-      setVoiceInputError('Не удалось запустить микрофон. Проверьте разрешение на его использование.')
+      setVoiceInputError(error.name === 'NotAllowedError'
+        ? 'Разрешите доступ к микрофону в настройках браузера.'
+        : error.name === 'NotFoundError'
+          ? 'Не удалось найти микрофон. Проверьте подключение устройства.'
+          : 'Не удалось запустить микрофон. Проверьте разрешение на его использование.')
     }
   }
 
@@ -1314,7 +1340,7 @@ function App() {
   }
 
   const handleOpenWeeklySchedule = () => {
-    setPage('schedule')
+    changePage('schedule')
     setScheduleEditorOpen(true)
   }
 
@@ -1546,7 +1572,7 @@ function App() {
       setAssistantMessages([])
       setAssistantError('')
       setOnboardingOpen(false)
-      setPage('home')
+      changePage('home')
     } catch {
       setAuthError('Не удалось завершить сессию. Проверьте подключение к серверу.')
     }
@@ -1738,7 +1764,7 @@ function App() {
         <OnboardingModal
           onComplete={(startSchedule) => {
             if (startSchedule) {
-              setPage('schedule')
+              changePage('schedule')
               setScheduleEditorOpen(true)
             }
             setOnboardingOpen(false)
@@ -1760,7 +1786,7 @@ function App() {
               aria-current={page === key ? 'page' : undefined}
               title={label}
               onClick={() => {
-                setPage(key)
+                changePage(key)
                 if (key === 'schedule') setScheduleEditorOpen(true)
               }}
             >
@@ -2225,7 +2251,8 @@ function App() {
 
             {assistantError && <p className="schedule-error assistant-error" role="alert">{assistantError}</p>}
             {voiceInputError && <p className="schedule-error assistant-error" role="alert">{voiceInputError}</p>}
-            {voiceInputActive && <p className="voice-input-status" role="status">Слушаю… Говорите по-русски — текст появится в поле сообщения.</p>}
+            {voiceInputActive && <p className="voice-input-status" role="status">Запись идёт. Нажмите на микрофон, чтобы распознать речь.</p>}
+            {voiceInputProcessing && <p className="voice-input-status" role="status">Распознаю речь…</p>}
             <form className="input-row" onSubmit={(event) => {
               event.preventDefault()
               void handleSendAssistantMessage()
@@ -2243,8 +2270,8 @@ function App() {
                 type="button"
                 aria-label={voiceInputActive ? 'Остановить голосовой ввод' : 'Начать голосовой ввод'}
                 aria-pressed={voiceInputActive}
-                title={voiceInputActive ? 'Остановить голосовой ввод' : 'Голосовой ввод на русском языке'}
-                disabled={assistantInputDisabled}
+                title={voiceInputActive ? 'Остановить запись и распознать речь' : 'Голосовой ввод на русском языке'}
+                disabled={assistantInputDisabled || voiceInputProcessing}
                 onClick={handleToggleVoiceInput}
               >
                 🎙

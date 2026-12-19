@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import sqlite3
@@ -7,9 +8,10 @@ from collections.abc import Generator
 from contextlib import closing, contextmanager
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import server
+from starlette.requests import Request
 from server import (
     ASSISTANT_TOOLS,
     AssistantActionRequest,
@@ -1591,6 +1593,75 @@ class PlannedBlockMigrationTests(unittest.TestCase):
                     ).fetchone()["block_date"]
 
             self.assertEqual(migrated_date, expected_date.isoformat())
+
+
+class AssistantVoiceInputTests(unittest.TestCase):
+    def test_transcribe_endpoint_accepts_recorded_audio_and_uses_gemini(self) -> None:
+        body = b"recorded audio"
+
+        async def receive():
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/api/assistant/transcribe",
+                "headers": [(b"content-type", b"audio/webm;codecs=opus")],
+            },
+            receive,
+        )
+        with patch("server._gemini_audio_transcription", return_value="Привет!") as transcription:
+            result = asyncio.run(server.transcribe_assistant_audio(request, {"id": 1}))
+
+        self.assertEqual(result, {"text": "Привет!"})
+        transcription.assert_called_once_with(body, "audio/webm")
+
+    def test_audio_transcription_sends_audio_to_gemini_and_returns_text(self) -> None:
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.read.return_value = json.dumps({
+            "candidates": [{"content": {"parts": [{"text": "  Привет, мир!  "}]}}],
+        }).encode("utf-8")
+
+        with (
+            patch("server.GEMINI_API_KEY", "test-key"),
+            patch("server.GEMINI_MODEL", "gemini-test"),
+            patch("server.urllib.request.urlopen", return_value=response) as urlopen,
+        ):
+            transcript = server._gemini_audio_transcription(b"sample audio", "audio/webm")
+
+        self.assertEqual(transcript, "Привет, мир!")
+        request = urlopen.call_args.args[0]
+        self.assertIn("/models/gemini-test:generateContent", request.full_url)
+        self.assertEqual(request.get_header("X-goog-api-key"), "test-key")
+        payload = json.loads(request.data)
+        audio_part = payload["contents"][0]["parts"][1]["inline_data"]
+        self.assertEqual(audio_part["mime_type"], "audio/webm")
+        self.assertEqual(base64.b64decode(audio_part["data"]), b"sample audio")
+
+    def test_audio_transcription_requires_gemini_api_key(self) -> None:
+        with patch("server.GEMINI_API_KEY", ""):
+            with self.assertRaises(server.HTTPException) as error:
+                server._gemini_audio_transcription(b"sample audio", "audio/webm")
+
+        self.assertEqual(error.exception.status_code, 503)
+
+    def test_audio_transcription_rejects_empty_model_response(self) -> None:
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.read.return_value = json.dumps({
+            "candidates": [{"content": {"parts": [{"text": "   "}]}}],
+        }).encode("utf-8")
+
+        with (
+            patch("server.GEMINI_API_KEY", "test-key"),
+            patch("server.urllib.request.urlopen", return_value=response),
+        ):
+            with self.assertRaises(server.HTTPException) as error:
+                server._gemini_audio_transcription(b"sample audio", "audio/webm")
+
+        self.assertEqual(error.exception.status_code, 422)
 
 
 if __name__ == "__main__":

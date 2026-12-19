@@ -20,11 +20,11 @@ from contextlib import asynccontextmanager, contextmanager
 from datetime import date, datetime, time as datetime_time, timedelta, timezone as datetime_timezone
 from pathlib import Path
 from typing import Annotated, Literal
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import load_dotenv
-from fastapi import Cookie, Depends, FastAPI, HTTPException, Response, status
+from fastapi import Cookie, Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
@@ -55,6 +55,8 @@ VAPID_SUBJECT = os.getenv("LUNIK_VAPID_SUBJECT", "").strip()
 REMINDER_POLL_SECONDS = 30
 WEEKDAYS = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
 WEEKDAY_NAMES = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
+MAX_VOICE_INPUT_BYTES = 8 * 1024 * 1024
+VOICE_INPUT_MIME_TYPES = {"audio/aac", "audio/mp4", "audio/mpeg", "audio/ogg", "audio/wav", "audio/webm"}
 logger = logging.getLogger(__name__)
 
 
@@ -1470,6 +1472,95 @@ def _gemini_chat_completion(messages: list[dict[str, object]]) -> dict[str, obje
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Gemini API вернул ответ без сообщения",
         ) from error
+
+
+def _gemini_audio_transcription(audio: bytes, mime_type: str) -> str:
+    if not GEMINI_API_KEY:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Не настроен GEMINI_API_KEY для распознавания речи.",
+        )
+
+    payload = json.dumps(
+        {
+            "contents": [{
+                "parts": [
+                    {"text": "Точно расшифруй речь на русском языке. Верни только распознанный текст, без пояснений."},
+                    {"inline_data": {"mime_type": mime_type, "data": base64.b64encode(audio).decode("ascii")}},
+                ],
+            }],
+            "generationConfig": {"temperature": 0},
+        }
+    ).encode("utf-8")
+    request = urllib.request.Request(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{quote(GEMINI_MODEL, safe='')}:generateContent",
+        data=payload,
+        headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        if error.code == 429:
+            detail = "Превышена квота Gemini API. Попробуйте позже."
+        elif error.code in {401, 403}:
+            detail = "Gemini API отклонил ключ или доступ. Проверьте настройки ключа и проекта."
+        elif error.code == 404:
+            detail = f"Gemini API не нашёл модель {GEMINI_MODEL}. Проверьте её ID и доступность."
+        else:
+            detail = f"Gemini API отклонил запрос на распознавание (HTTP {error.code})."
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=detail) from error
+    except (urllib.error.URLError, TimeoutError) as error:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Не удалось связаться с Gemini API. Проверьте интернет-соединение backend.",
+        ) from error
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Gemini API вернул некорректный ответ при распознавании речи.",
+        ) from error
+
+    try:
+        text = " ".join(
+            part["text"]
+            for part in result["candidates"][0]["content"]["parts"]
+            if isinstance(part.get("text"), str)
+        ).strip()
+    except (KeyError, IndexError, TypeError) as error:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Gemini API не вернул распознанный текст.",
+        ) from error
+    if not text:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="В записи не удалось распознать речь.")
+    return text[:4000]
+
+
+@app.post("/api/assistant/transcribe")
+async def transcribe_assistant_audio(
+    request: Request,
+    user: Annotated[sqlite3.Row, Depends(current_user)],
+) -> dict[str, str]:
+    mime_type = request.headers.get("content-type", "").split(";", maxsplit=1)[0].strip().lower()
+    if mime_type not in VOICE_INPUT_MIME_TYPES:
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail="Формат записи не поддерживается. Используйте актуальную версию Chrome или Edge.",
+        )
+
+    audio = bytearray()
+    async for chunk in request.stream():
+        audio.extend(chunk)
+        if len(audio) > MAX_VOICE_INPUT_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="Запись слишком длинная. Остановите диктовку и попробуйте ещё раз.",
+            )
+    if not audio:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Запись пустая. Попробуйте ещё раз.")
+    return {"text": _gemini_audio_transcription(bytes(audio), mime_type)}
 
 
 def _get_user_schedule_tasks(user_id: int) -> list[ScheduleTask]:
