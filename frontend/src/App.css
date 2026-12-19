@@ -2185,6 +2185,15 @@ button:hover {
     font-size: 0.68rem;
   }
 
+  .task-main {
+    flex: 1 1 100%;
+  }
+
+  .task-list-actions {
+    width: 100%;
+    flex-wrap: wrap;
+  }
+
   .routine-form {
     grid-template-columns: 1fr 1fr;
   }
