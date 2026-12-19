@@ -492,10 +492,12 @@ function App() {
     }
     if (!recording) return
 
-    recording.shouldTranscribe = shouldTranscribe
-    voiceRecorderRef.current = null
-    recording.recorder.stop()
-    recording.stream.getTracks().forEach((track) => track.stop())
+    if (!shouldTranscribe) {
+      recording.shouldTranscribe = false
+    } else if (recording.recorder.state !== 'inactive') {
+      setVoiceInputProcessing(true)
+    }
+    if (recording.recorder.state !== 'inactive') recording.recorder.stop()
   }
 
   const changePage = (nextPage) => {
@@ -1018,17 +1020,25 @@ function App() {
         voiceRecorderRef.current = null
         stream.getTracks().forEach((track) => track.stop())
         setVoiceInputActive(false)
+        setVoiceInputProcessing(false)
         setVoiceInputError('Не удалось записать звук. Проверьте микрофон и попробуйте ещё раз.')
       }
       recorder.onstop = async () => {
-        if (!voiceRecorderRef.current) setVoiceInputActive(false)
+        if (voiceRecorderRef.current === recording) {
+          voiceRecorderRef.current = null
+          setVoiceInputActive(false)
+        }
+        // Keep the stream alive until MediaRecorder has delivered its final data chunk.
+        recording.stream.getTracks().forEach((track) => track.stop())
         if (!recording.shouldTranscribe) return
         if (!recording.chunks.length) {
+          setVoiceInputProcessing(false)
           setVoiceInputError('Запись пустая. Попробуйте ещё раз.')
           return
         }
         const blob = new Blob(recording.chunks, { type: recorder.mimeType || recording.chunks[0].type })
         if (!blob.size) {
+          setVoiceInputProcessing(false)
           setVoiceInputError('Запись пустая. Попробуйте ещё раз.')
           return
         }
