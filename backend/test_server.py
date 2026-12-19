@@ -1600,6 +1600,57 @@ class PushReminderDeliveryTests(unittest.TestCase):
 
         self.assertEqual(error.exception.status_code, 409)
 
+    def test_task_can_be_finished_with_a_manual_duration(self) -> None:
+        task = ScheduleTask(
+            id=12,
+            title="Поиграть в Fortnite",
+            duration="30 мин",
+            deadline="Ср",
+            deadline_date=date(2026, 12, 16),
+            done=False,
+            actual_duration_minutes=12,
+        )
+        server.save_schedule(server.ScheduleUpdate(tasks=[task]), {"id": 1})
+
+        result = server.record_task_time(
+            task.id,
+            TaskTimeActionRequest(action="finish_manual", duration_minutes=46),
+            {"id": 1},
+        )
+
+        self.assertTrue(result["task"]["done"])
+        self.assertEqual(result["task"]["actual_duration_minutes"], 58)
+        self.assertIsNone(result["task"]["started_at"])
+        self.assertEqual(server._get_user_schedule_tasks(1)[0].actual_duration_minutes, 58)
+
+    def test_manual_task_finish_requires_duration_and_cannot_override_timer(self) -> None:
+        task = ScheduleTask(
+            id=13,
+            title="Прочитать главу",
+            duration="20 мин",
+            deadline="Ср",
+            deadline_date=date(2026, 12, 16),
+            done=False,
+            started_at=datetime(2026, 12, 16, 9, 0, tzinfo=timezone.utc),
+        )
+        server.save_schedule(server.ScheduleUpdate(tasks=[task]), {"id": 1})
+
+        with self.assertRaises(server.HTTPException) as missing_duration_error:
+            server.record_task_time(
+                task.id,
+                TaskTimeActionRequest(action="finish_manual"),
+                {"id": 1},
+            )
+        self.assertEqual(missing_duration_error.exception.status_code, 422)
+
+        with self.assertRaises(server.HTTPException) as running_timer_error:
+            server.record_task_time(
+                task.id,
+                TaskTimeActionRequest(action="finish_manual", duration_minutes=25),
+                {"id": 1},
+            )
+        self.assertEqual(running_timer_error.exception.status_code, 409)
+
 
 class PlannedBlockMigrationTests(unittest.TestCase):
     def test_recurring_event_end_date_column_is_migrated(self) -> None:

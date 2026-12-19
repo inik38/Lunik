@@ -225,7 +225,8 @@ class TaskRescheduleRequest(BaseModel):
 
 
 class TaskTimeActionRequest(BaseModel):
-    action: Literal["start", "finish", "extend"]
+    action: Literal["start", "finish", "extend", "finish_manual"]
+    duration_minutes: int | None = Field(default=None, ge=1, le=10080)
 
 
 class UserSettings(BaseModel):
@@ -2965,7 +2966,7 @@ def record_task_time(
             updated_task = task.model_copy(
                 update={"extra_time_minutes": task.extra_time_minutes + 15}
             )
-        else:
+        elif request.action == "finish":
             if task.done or task.started_at is None:
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
@@ -2982,6 +2983,30 @@ def record_task_time(
                 update={
                     "started_at": None,
                     "actual_duration_minutes": (task.actual_duration_minutes or 0) + elapsed_minutes,
+                    "done": True,
+                }
+            )
+        else:
+            if request.duration_minutes is None:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Укажи фактическую длительность задачи",
+                )
+            if task.done:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Выполненную задачу нельзя завершить повторно",
+                )
+            if task.started_at is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Задача уже начата; заверши её с помощью таймера",
+                )
+            updated_task = task.model_copy(
+                update={
+                    "actual_duration_minutes": (
+                        (task.actual_duration_minutes or 0) + request.duration_minutes
+                    ),
                     "done": True,
                 }
             )

@@ -177,6 +177,9 @@ const durationInMinutes = (duration) => {
   const bareMinutes = duration.match(/^\s*(\d+)\s*$/)
   return bareMinutes ? Number(bareMinutes[1]) : null
 }
+const dateTimeLocalValue = (date) => (
+  `${dateKey(date)}T${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+)
 const getBlocksForDate = (date, events, plannedBlocks, tasks = []) => [
   ...events
     .filter((event) => (
@@ -366,6 +369,11 @@ function App() {
   const [rescheduleError, setRescheduleError] = useState('')
   const [taskTimePending, setTaskTimePending] = useState(null)
   const [taskTimeError, setTaskTimeError] = useState('')
+  const [manualFinishTaskId, setManualFinishTaskId] = useState(null)
+  const [manualFinishMode, setManualFinishMode] = useState('duration')
+  const [manualFinishDuration, setManualFinishDuration] = useState('30')
+  const [manualFinishStart, setManualFinishStart] = useState('')
+  const [manualFinishEnd, setManualFinishEnd] = useState('')
   const [events, setEvents] = useState([])
   const [eventsOwner, setEventsOwner] = useState(null)
   const [eventsStatus, setEventsStatus] = useState('loading')
@@ -1187,7 +1195,7 @@ function App() {
     setDraft(createTaskDraft())
   }
 
-  const handleTaskTimeAction = async (taskId, action) => {
+  const handleTaskTimeAction = async (taskId, action, extra = {}) => {
     setTaskTimePending(taskId)
     setTaskTimeError('')
     try {
@@ -1195,18 +1203,56 @@ function App() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
-        body: JSON.stringify({ action }),
+        body: JSON.stringify({ action, ...extra }),
       })
       const data = await response.json()
       if (!response.ok) throw new Error(data.detail || 'Не удалось сохранить фактическое время')
       setTasks((current) => current.map((task) => (
         task.id === data.task.id ? data.task : task
       )))
+      return true
     } catch (error) {
       setTaskTimeError(error.message || 'Не удалось сохранить фактическое время')
+      return false
     } finally {
       setTaskTimePending(null)
     }
+  }
+
+  const openManualTaskFinish = (task) => {
+    const now = new Date()
+    const estimatedDuration = durationInMinutes(task.duration) || 30
+    setManualFinishTaskId(task.id)
+    setManualFinishMode('duration')
+    setManualFinishDuration(String(estimatedDuration))
+    setManualFinishStart(dateTimeLocalValue(new Date(now.getTime() - estimatedDuration * 60 * 1000)))
+    setManualFinishEnd(dateTimeLocalValue(now))
+    setTaskTimeError('')
+  }
+
+  const handleManualTaskFinish = async (event) => {
+    event.preventDefault()
+    const task = tasks.find((item) => item.id === manualFinishTaskId)
+    if (!task) return
+
+    let durationMinutes
+    if (manualFinishMode === 'duration') {
+      durationMinutes = Number(manualFinishDuration)
+    } else {
+      const start = new Date(manualFinishStart)
+      const end = new Date(manualFinishEnd)
+      durationMinutes = Math.ceil((end.getTime() - start.getTime()) / 60000)
+    }
+
+    if (!Number.isInteger(durationMinutes) || durationMinutes < 1 || durationMinutes > 10080) {
+      setTaskTimeError('Укажи длительность от 1 минуты до 7 дней и проверь время начала и конца.')
+      return
+    }
+
+    const saved = await handleTaskTimeAction(task.id, 'finish_manual', {
+      duration_minutes: durationMinutes,
+    })
+    if (saved) setManualFinishTaskId(null)
   }
 
   const handleToggleTask = (taskId) => {
@@ -1651,6 +1697,109 @@ function App() {
                 ))
               )}
             </div>
+          </section>
+        </div>
+      )}
+      {manualFinishTaskId !== null && (
+        <div
+          className="calendar-day-backdrop"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && taskTimePending !== manualFinishTaskId) {
+              setManualFinishTaskId(null)
+            }
+          }}
+        >
+          <section
+            className="calendar-day-dialog schedule-completion-dialog manual-task-time-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="manual-task-time-title"
+          >
+            <header className="calendar-day-header">
+              <div>
+                <span className="eyebrow">Фактическое время</span>
+                <h2 id="manual-task-time-title">
+                  Завершить «{tasks.find((task) => task.id === manualFinishTaskId)?.title}»?
+                </h2>
+              </div>
+            </header>
+            <form onSubmit={handleManualTaskFinish}>
+              <div className="manual-time-modes">
+                <label>
+                  <input
+                    type="radio"
+                    name="manual-finish-mode"
+                    value="duration"
+                    checked={manualFinishMode === 'duration'}
+                    onChange={() => setManualFinishMode('duration')}
+                  />
+                  Длительность
+                </label>
+                <label>
+                  <input
+                    type="radio"
+                    name="manual-finish-mode"
+                    value="range"
+                    checked={manualFinishMode === 'range'}
+                    onChange={() => setManualFinishMode('range')}
+                  />
+                  Начало и конец
+                </label>
+              </div>
+              {manualFinishMode === 'duration' ? (
+                <label className="manual-time-field">
+                  Сколько минут заняла задача?
+                  <input
+                    type="number"
+                    min="1"
+                    max="10080"
+                    step="1"
+                    required
+                    value={manualFinishDuration}
+                    onChange={(event) => setManualFinishDuration(event.target.value)}
+                  />
+                </label>
+              ) : (
+                <div className="manual-time-range">
+                  <label className="manual-time-field">
+                    Начало
+                    <input
+                      type="datetime-local"
+                      required
+                      value={manualFinishStart}
+                      onChange={(event) => setManualFinishStart(event.target.value)}
+                    />
+                  </label>
+                  <label className="manual-time-field">
+                    Конец
+                    <input
+                      type="datetime-local"
+                      required
+                      value={manualFinishEnd}
+                      onChange={(event) => setManualFinishEnd(event.target.value)}
+                    />
+                  </label>
+                </div>
+              )}
+              {taskTimeError && <p className="schedule-error" role="alert">{taskTimeError}</p>}
+              <div className="schedule-completion-actions">
+                <button
+                  className="ghost-btn"
+                  type="button"
+                  disabled={taskTimePending === manualFinishTaskId}
+                  onClick={() => setManualFinishTaskId(null)}
+                >
+                  Отмена
+                </button>
+                <button
+                  className="primary-btn"
+                  type="submit"
+                  disabled={taskTimePending === manualFinishTaskId}
+                >
+                  {taskTimePending === manualFinishTaskId ? 'Сохраняем…' : 'Завершить задачу'}
+                </button>
+              </div>
+            </form>
           </section>
         </div>
       )}
@@ -2656,14 +2805,24 @@ function App() {
                             </button>
                           </>
                         ) : (
-                          <button
-                            className="task-time-action"
-                            type="button"
-                            disabled={taskTimePending === task.id}
-                            onClick={() => void handleTaskTimeAction(task.id, 'start')}
-                          >
-                            Начал
-                          </button>
+                          <>
+                            <button
+                              className="task-time-action"
+                              type="button"
+                              disabled={taskTimePending === task.id}
+                              onClick={() => void handleTaskTimeAction(task.id, 'start')}
+                            >
+                              Начал
+                            </button>
+                            <button
+                              className="task-time-action"
+                              type="button"
+                              disabled={taskTimePending === task.id}
+                              onClick={() => openManualTaskFinish(task)}
+                            >
+                              Закончил
+                            </button>
+                          </>
                         )
                       )}
                       {!task.done && (
