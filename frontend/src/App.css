@@ -823,6 +823,11 @@
 .settings-row {
   display: flex;
   gap: 12px;
+  min-width: 0;
+}
+
+.settings-row > label {
+  min-width: 0;
 }
 
 .settings-form .primary-btn {
@@ -2006,8 +2011,12 @@
 
 .input-row.inline {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 0.75fr) minmax(0, 1.25fr);
   gap: 12px;
+}
+
+.input-row.inline > * {
+  min-width: 0;
 }
 
 .duration-input {
@@ -2388,6 +2397,11 @@ button:hover {
 
   .settings-row {
     flex-direction: column;
+  }
+
+  .settings-row > label {
+    flex: none;
+    width: 100%;
   }
 
   .recurring-panel-home .settings-row {
