@@ -2268,6 +2268,20 @@ button:hover {
   .recurring-panel-home .day-switcher {
     flex-wrap: wrap;
   }
+
+  .input-row.inline {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+
+  .task-list-actions {
+    width: 100%;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .task-list-actions > button {
+    white-space: nowrap;
+  }
 }
 
 .app-shell[data-theme="light"] {
