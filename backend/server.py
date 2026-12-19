@@ -3136,9 +3136,9 @@ if FRONTEND_DIST.is_dir():
         dist_dir = FRONTEND_DIST.resolve()
         file_path = (FRONTEND_DIST / full_path).resolve()
         if full_path and file_path.is_file() and dist_dir in file_path.parents:
-            return FileResponse(file_path)
+            return FileResponse(file_path, headers={"Cache-Control": "no-cache"})
 
-        return FileResponse(FRONTEND_DIST / "index.html")
+        return FileResponse(FRONTEND_DIST / "index.html", headers={"Cache-Control": "no-cache"})
 
 
 if __name__ == "__main__":
