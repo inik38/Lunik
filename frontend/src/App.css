@@ -788,6 +788,8 @@
   display: flex;
   flex: 1;
   flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
   gap: 7px;
   color: #cbd8ee;
   font-size: 0.86rem;
@@ -824,6 +826,7 @@
   display: flex;
   gap: 12px;
   min-width: 0;
+  max-width: 100%;
 }
 
 .settings-row > label {
@@ -1988,17 +1991,23 @@
   margin-top: 18px;
   display: flex;
   flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
   gap: 12px;
 }
 
 .task-form input {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   box-sizing: border-box;
 }
 
 .task-time-input {
   display: flex;
   flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
   gap: 6px;
   color: #9aaac5;
   font-size: 0.86rem;
@@ -2012,6 +2021,8 @@
 .input-row.inline {
   display: grid;
   grid-template-columns: minmax(0, 0.75fr) minmax(0, 1.25fr);
+  min-width: 0;
+  max-width: 100%;
   gap: 12px;
 }
 
