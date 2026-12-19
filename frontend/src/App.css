@@ -2402,6 +2402,16 @@ button:hover {
   .settings-row > label {
     flex: none;
     width: 100%;
+    max-width: 100%;
+  }
+
+  .settings-row input,
+  .settings-row select {
+    max-width: 100%;
+  }
+
+  .input-row.inline {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .recurring-panel-home .settings-row {
