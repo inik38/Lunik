@@ -180,6 +180,26 @@ const durationInMinutes = (duration) => {
 const dateTimeLocalValue = (date) => (
   `${dateKey(date)}T${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
 )
+const shiftDateTime = (dateStr, timeStr, deltaMinutes) => {
+  const [year, month, day] = dateStr.split('-').map(Number)
+  const [hours, minutes] = timeStr.split(':').map(Number)
+  const shifted = new Date(year, month - 1, day, hours, minutes + deltaMinutes)
+  return {
+    date: dateKey(shifted),
+    start_time: `${String(shifted.getHours()).padStart(2, '0')}:${String(shifted.getMinutes()).padStart(2, '0')}`,
+    timestamp: shifted.getTime(),
+  }
+}
+const nextHalfHourSlot = (baseDate = new Date()) => {
+  const next = new Date(baseDate)
+  next.setSeconds(0, 0)
+  const minutes = next.getMinutes()
+  next.setMinutes(minutes < 30 ? 30 : 60)
+  return {
+    date: dateKey(next),
+    start_time: `${String(next.getHours()).padStart(2, '0')}:${String(next.getMinutes()).padStart(2, '0')}`,
+  }
+}
 const getBlocksForDate = (date, events, plannedBlocks, tasks = []) => [
   ...events
     .filter((event) => (
@@ -367,6 +387,9 @@ function App() {
   const [rescheduleSlots, setRescheduleSlots] = useState([])
   const [rescheduleStatus, setRescheduleStatus] = useState(rescheduleTaskId ? 'loading' : 'idle')
   const [rescheduleError, setRescheduleError] = useState('')
+  const [rescheduleCustomDate, setRescheduleCustomDate] = useState('')
+  const [rescheduleCustomTime, setRescheduleCustomTime] = useState('')
+  const [deleteCompletedPromptTaskId, setDeleteCompletedPromptTaskId] = useState(null)
   const [taskTimePending, setTaskTimePending] = useState(null)
   const [taskTimeError, setTaskTimeError] = useState('')
   const [manualFinishTaskId, setManualFinishTaskId] = useState(null)
@@ -663,6 +686,17 @@ function App() {
         if (!active) return
         setRescheduleSlots(data.slots)
         setRescheduleStatus('ready')
+        if (data.slots.length > 0) {
+          setRescheduleCustomDate((current) => current || data.slots[0].date)
+          setRescheduleCustomTime((current) => current || data.slots[0].start_time)
+        } else if (data.task) {
+          const fallback = nextHalfHourSlot()
+          const targetDate = data.task.deadline_date && data.task.deadline_date >= dateKey(new Date())
+            ? data.task.deadline_date
+            : fallback.date
+          setRescheduleCustomDate((current) => current || targetDate)
+          setRescheduleCustomTime((current) => current || fallback.start_time)
+        }
       })
       .catch((error) => {
         if (!active) return
@@ -1210,6 +1244,10 @@ function App() {
       setTasks((current) => current.map((task) => (
         task.id === data.task.id ? data.task : task
       )))
+      if (action === 'finish' || action === 'finish_manual') {
+        setInAppReminders((current) => current.filter((reminder) => reminder.task.id !== taskId))
+        setDeleteCompletedPromptTaskId(taskId)
+      }
       return true
     } catch (error) {
       setTaskTimeError(error.message || 'Не удалось сохранить фактическое время')
@@ -1257,25 +1295,46 @@ function App() {
 
   const handleToggleTask = (taskId) => {
     const task = tasks.find((item) => item.id === taskId)
-    if (task?.started_at && !task.done) {
+    if (!task) return
+    if (task.started_at && !task.done) {
       void handleTaskTimeAction(taskId, 'finish')
       return
     }
-    setTasks((current) => current.map((task) => (
-      task.id === taskId ? { ...task, done: !task.done } : task
+    const markingDone = !task.done
+    setTasks((current) => current.map((item) => (
+      item.id === taskId ? { ...item, done: markingDone } : item
     )))
-    setInAppReminders((current) => current.filter((reminder) => reminder.task.id !== taskId))
+    if (markingDone) {
+      setInAppReminders((current) => current.filter((reminder) => reminder.task.id !== taskId))
+      setDeleteCompletedPromptTaskId(taskId)
+    }
   }
 
   const handleDeleteTask = (taskId) => {
     setTasks((current) => current.filter((task) => task.id !== taskId))
     setInAppReminders((current) => current.filter((reminder) => reminder.task.id !== taskId))
+    setDeleteCompletedPromptTaskId((current) => (current === taskId ? null : current))
   }
 
   const openTaskReschedule = (taskId) => {
     const url = new URL(window.location.href)
     url.searchParams.set('rescheduleTask', String(taskId))
     window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`)
+    const task = tasks.find((item) => item.id === taskId)
+    const fallback = nextHalfHourSlot()
+    if (task?.deadline_date && task?.start_time) {
+      const shifted = shiftDateTime(task.deadline_date, task.start_time, 30)
+      if (shifted.timestamp > Date.now()) {
+        setRescheduleCustomDate(shifted.date)
+        setRescheduleCustomTime(shifted.start_time)
+      } else {
+        setRescheduleCustomDate(fallback.date)
+        setRescheduleCustomTime(fallback.start_time)
+      }
+    } else {
+      setRescheduleCustomDate(task?.deadline_date && task.deadline_date >= todayKey ? task.deadline_date : fallback.date)
+      setRescheduleCustomTime(fallback.start_time)
+    }
     setRescheduleTaskId(taskId)
     setRescheduleStatus('loading')
     setRescheduleError('')
@@ -1287,12 +1346,23 @@ function App() {
     window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`)
     setRescheduleTaskId(null)
     setRescheduleSlots([])
+    setRescheduleCustomDate('')
+    setRescheduleCustomTime('')
     setRescheduleStatus('idle')
     setRescheduleError('')
   }
 
   const handleRescheduleTask = async (slot) => {
     if (!rescheduleTaskId) return
+    const currentTask = tasks.find((task) => task.id === rescheduleTaskId)
+    if (
+      currentTask
+      && currentTask.deadline_date === slot.date
+      && currentTask.start_time === slot.start_time
+    ) {
+      setRescheduleError('Задача уже запланирована на это время')
+      return
+    }
     setRescheduleStatus('saving')
     setRescheduleError('')
     try {
@@ -1316,6 +1386,18 @@ function App() {
       setRescheduleError(error.message || 'Не удалось перенести задачу')
       setRescheduleStatus('ready')
     }
+  }
+
+  const handleCustomRescheduleSubmit = (event) => {
+    event.preventDefault()
+    if (!rescheduleCustomDate || !rescheduleCustomTime) {
+      setRescheduleError('Укажи дату и время переноса')
+      return
+    }
+    void handleRescheduleTask({
+      date: rescheduleCustomDate,
+      start_time: rescheduleCustomTime,
+    })
   }
 
   const handleEnablePush = async () => {
@@ -1575,6 +1657,7 @@ function App() {
     setPushStatus({ loading: true, configured: false, subscribed: false, permissionGranted: false, error: '' })
     setInAppReminders([])
     setInAppReminderError('')
+    setDeleteCompletedPromptTaskId(null)
     setEvents([])
     setEventsOwner(null)
     setEventsStatus('loading')
@@ -1616,6 +1699,7 @@ function App() {
       setPushStatus({ loading: true, configured: false, subscribed: false, permissionGranted: false, error: '' })
       setInAppReminders([])
       setInAppReminderError('')
+      setDeleteCompletedPromptTaskId(null)
       setEvents([])
       setEventsOwner(null)
       setEventsStatus('loading')
@@ -1682,16 +1766,33 @@ function App() {
               ) : (
                 selectedDayBlocks.map((block) => (
                   <article
-                    className={`calendar-day-event ${categoryStyles[block.category]}`}
+                    className={`calendar-day-event ${categoryStyles[block.category]} ${block.isTask && block.done ? 'completed' : ''}`}
                     key={`${block.isTask ? 'task' : block.isPlanned ? 'plan' : 'event'}-${block.id}`}
                   >
                     <div className="calendar-day-time">
                       <strong>{block.isTask ? block.start || 'Время не указано' : block.start}</strong>
                       <span>{block.isTask ? block.duration : block.end}</span>
                     </div>
-                    <div>
+                    <div className="calendar-day-event-body">
                       <strong>{block.title}</strong>
                       <span>{block.isTask ? (block.done ? 'Задача выполнена' : 'Задача') : block.isPlanned ? 'План' : eventCategories[block.category]}</span>
+                      <div className="event-actions">
+                        <button
+                          type="button"
+                          disabled={block.isTask
+                            ? scheduleOwner !== user.username || scheduleStatus !== 'saved'
+                            : block.isPlanned
+                              ? plannedBlocksOwner !== user.username
+                              : eventsOwner !== user.username || eventsStatus === 'loading' || eventsStatus === 'saving'}
+                          onClick={() => {
+                            if (block.isTask) handleDeleteTask(block.id)
+                            else if (block.isPlanned) void handleDeletePlannedBlock(block.id)
+                            else void handleDeleteEvent(block.id)
+                          }}
+                        >
+                          {block.isTask ? 'Удалить задачу' : 'Удалить'}
+                        </button>
+                      </div>
                     </div>
                   </article>
                 ))
@@ -1852,76 +1953,214 @@ function App() {
           </section>
         </div>
       )}
-      {rescheduleTaskId && (
+      {deleteCompletedPromptTaskId !== null && (
         <div
           className="calendar-day-backdrop"
           onMouseDown={(event) => {
-            if (event.target === event.currentTarget && rescheduleStatus !== 'saving') {
-              closeTaskReschedule()
-            }
+            if (event.target === event.currentTarget) setDeleteCompletedPromptTaskId(null)
           }}
         >
           <section
-            className="calendar-day-dialog schedule-completion-dialog reschedule-dialog"
+            className="calendar-day-dialog schedule-completion-dialog"
             role="dialog"
             aria-modal="true"
-            aria-labelledby="reschedule-title"
+            aria-labelledby="delete-completed-task-title"
           >
             <header className="calendar-day-header">
               <div>
-                <span className="eyebrow">Перенос задачи</span>
-                <h2 id="reschedule-title">
-                  {tasks.find((task) => task.id === rescheduleTaskId)?.title || 'Выбери новое время'}
-                </h2>
+                <span className="eyebrow">Задача выполнена</span>
+                <h2 id="delete-completed-task-title">Удалить задачу из расписания?</h2>
               </div>
-              <button
-                className="ghost-btn"
-                type="button"
-                aria-label="Закрыть перенос задачи"
-                disabled={rescheduleStatus === 'saving'}
-                onClick={closeTaskReschedule}
-              >
-                ×
-              </button>
             </header>
             <p className="schedule-completion-copy">
-              Подходящие слоты не пересекаются с задачами и событиями в твоём расписании.
+              Задача «{tasks.find((task) => task.id === deleteCompletedPromptTaskId)?.title}» отмечена выполненной.
+              Удалить её из расписания или оставить в списке?
             </p>
-            {rescheduleStatus === 'loading' && <p className="empty-events">Ищем свободные слоты…</p>}
-            {rescheduleError && <p className="schedule-error" role="alert">{rescheduleError}</p>}
-            {rescheduleStatus === 'ready' && rescheduleSlots.length > 0 && (
-              <div className="reschedule-slots">
-                {rescheduleSlots.map((slot) => (
-                  <button
-                    className="reschedule-slot"
-                    key={`${slot.date}-${slot.start_time}`}
-                    type="button"
-                    disabled={rescheduleStatus === 'saving'}
-                    onClick={() => void handleRescheduleTask(slot)}
-                  >
-                    <strong>{formatDateKey(slot.date)}</strong>
-                    <span>{slot.start_time}</span>
-                  </button>
-                ))}
-              </div>
-            )}
-            {rescheduleStatus === 'ready' && rescheduleSlots.length === 0 && (
-              <p className="empty-events">В ближайшие 7 дней свободных слотов не найдено.</p>
-            )}
-            {rescheduleStatus === 'saving' && <p className="empty-events">Переносим задачу…</p>}
             <div className="schedule-completion-actions">
               <button
                 className="ghost-btn"
                 type="button"
-                disabled={rescheduleStatus === 'saving'}
-                onClick={closeTaskReschedule}
+                onClick={() => setDeleteCompletedPromptTaskId(null)}
               >
-                Закрыть
+                Оставить
+              </button>
+              <button
+                className="primary-btn"
+                type="button"
+                onClick={() => {
+                  const taskId = deleteCompletedPromptTaskId
+                  setDeleteCompletedPromptTaskId(null)
+                  handleDeleteTask(taskId)
+                }}
+              >
+                Удалить задачу
               </button>
             </div>
           </section>
         </div>
       )}
+      {rescheduleTaskId && (() => {
+        const currentTask = tasks.find((task) => task.id === rescheduleTaskId)
+        const quickOptions = currentTask?.deadline_date && currentTask?.start_time
+          ? [
+              { label: '−30 мин', delta: -30 },
+              { label: '+30 мин', delta: 30 },
+              { label: '+1 час', delta: 60 },
+            ].map((option) => {
+              const shifted = shiftDateTime(currentTask.deadline_date, currentTask.start_time, option.delta)
+              return {
+                ...option,
+                ...shifted,
+                disabled: rescheduleStatus === 'saving' || shifted.timestamp <= Date.now(),
+              }
+            })
+          : []
+        return (
+          <div
+            className="calendar-day-backdrop"
+            onMouseDown={(event) => {
+              if (event.target === event.currentTarget && rescheduleStatus !== 'saving') {
+                closeTaskReschedule()
+              }
+            }}
+          >
+            <section
+              className="calendar-day-dialog schedule-completion-dialog reschedule-dialog"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="reschedule-title"
+            >
+              <header className="calendar-day-header">
+                <div>
+                  <span className="eyebrow">Перенос задачи</span>
+                  <h2 id="reschedule-title">
+                    {currentTask?.title || 'Выбери новое время'}
+                  </h2>
+                  {currentTask?.deadline_date && (
+                    <p className="reschedule-current">
+                      Сейчас: {formatDateKey(currentTask.deadline_date)}
+                      {currentTask.start_time ? ` в ${currentTask.start_time}` : ''}
+                    </p>
+                  )}
+                </div>
+                <button
+                  className="ghost-btn"
+                  type="button"
+                  aria-label="Закрыть перенос задачи"
+                  disabled={rescheduleStatus === 'saving'}
+                  onClick={closeTaskReschedule}
+                >
+                  ×
+                </button>
+              </header>
+
+              {quickOptions.length > 0 && (
+                <div className="reschedule-section">
+                  <span className="reschedule-section-title">Быстрый перенос</span>
+                  <div className="reschedule-quick-actions">
+                    {quickOptions.map((option) => (
+                      <button
+                        className="reschedule-quick-btn"
+                        key={option.label}
+                        type="button"
+                        disabled={option.disabled}
+                        onClick={() => void handleRescheduleTask({
+                          date: option.date,
+                          start_time: option.start_time,
+                        })}
+                      >
+                        <strong>{option.label}</strong>
+                        <span>
+                          {option.date !== currentTask.deadline_date
+                            ? `${dateFromKey(option.date).toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' })}, ${option.start_time}`
+                            : option.start_time}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <form className="reschedule-section reschedule-custom-form" onSubmit={handleCustomRescheduleSubmit}>
+                <span className="reschedule-section-title">Своё время</span>
+                <div className="reschedule-custom-fields">
+                  <label className="manual-time-field">
+                    Дата
+                    <input
+                      type="date"
+                      required
+                      min={todayKey}
+                      value={rescheduleCustomDate}
+                      disabled={rescheduleStatus === 'saving'}
+                      onChange={(event) => {
+                        setRescheduleCustomDate(event.target.value)
+                        setRescheduleError('')
+                      }}
+                    />
+                  </label>
+                  <label className="manual-time-field">
+                    Время
+                    <input
+                      type="time"
+                      required
+                      value={rescheduleCustomTime}
+                      disabled={rescheduleStatus === 'saving'}
+                      onChange={(event) => {
+                        setRescheduleCustomTime(event.target.value)
+                        setRescheduleError('')
+                      }}
+                    />
+                  </label>
+                  <button
+                    className="primary-btn"
+                    type="submit"
+                    disabled={rescheduleStatus === 'saving' || !rescheduleCustomDate || !rescheduleCustomTime}
+                  >
+                    Перенести
+                  </button>
+                </div>
+              </form>
+
+              <div className="reschedule-section">
+                <span className="reschedule-section-title">Свободные слоты (до 22:00)</span>
+                {rescheduleStatus === 'loading' && <p className="empty-events">Ищем свободные слоты…</p>}
+                {rescheduleStatus === 'ready' && rescheduleSlots.length > 0 && (
+                  <div className="reschedule-slots">
+                    {rescheduleSlots.map((slot) => (
+                      <button
+                        className="reschedule-slot"
+                        key={`${slot.date}-${slot.start_time}`}
+                        type="button"
+                        disabled={rescheduleStatus === 'saving'}
+                        onClick={() => void handleRescheduleTask(slot)}
+                      >
+                        <strong>{formatDateKey(slot.date)}</strong>
+                        <span>{slot.start_time}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {rescheduleStatus === 'ready' && rescheduleSlots.length === 0 && (
+                  <p className="empty-events">В ближайшие 7 дней свободных слотов не найдено.</p>
+                )}
+              </div>
+
+              {rescheduleError && <p className="schedule-error" role="alert">{rescheduleError}</p>}
+              {rescheduleStatus === 'saving' && <p className="empty-events">Переносим задачу…</p>}
+              <div className="schedule-completion-actions">
+                <button
+                  className="ghost-btn"
+                  type="button"
+                  disabled={rescheduleStatus === 'saving'}
+                  onClick={closeTaskReschedule}
+                >
+                  Закрыть
+                </button>
+              </div>
+            </section>
+          </div>
+        )
+      })()}
       {onboardingOpen && (
         <OnboardingModal
           onComplete={(startSchedule) => {

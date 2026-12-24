@@ -1204,6 +1204,55 @@ class ReminderScheduleTests(unittest.TestCase):
         self.assertEqual(slots[0], {"date": "2026-12-16", "start_time": "10:30"})
         self.assertEqual(len(slots), 3)
 
+    def test_reschedule_slots_skip_current_time_and_extend_to_22_00(self) -> None:
+        task = ScheduleTask(
+            id=1,
+            title="Повторить тему",
+            duration="30 мин",
+            deadline="Ср",
+            deadline_date=date(2026, 12, 16),
+            start_time="20:30",
+            done=False,
+        )
+
+        slots = _suggest_task_slots(
+            task,
+            [task],
+            [],
+            [],
+            datetime(2026, 12, 16, 20, 15, tzinfo=timezone.utc),
+        )
+
+        self.assertEqual(
+            slots,
+            [
+                {"date": "2026-12-16", "start_time": "21:00"},
+                {"date": "2026-12-16", "start_time": "21:30"},
+                {"date": "2026-12-16", "start_time": "22:00"},
+            ],
+        )
+
+    def test_reschedule_slots_skip_exact_current_minute(self) -> None:
+        task = ScheduleTask(
+            id=1,
+            title="Чтение",
+            duration="30 мин",
+            deadline="Ср",
+            deadline_date=date(2026, 12, 16),
+            start_time="08:45",
+            done=False,
+        )
+
+        slots = _suggest_task_slots(
+            task,
+            [task],
+            [],
+            [],
+            datetime(2026, 12, 16, 9, 0, tzinfo=timezone.utc),
+        )
+
+        self.assertEqual(slots[0], {"date": "2026-12-16", "start_time": "09:30"})
+
 
 class SleepLogTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -1536,6 +1585,29 @@ class PushReminderDeliveryTests(unittest.TestCase):
         self.assertEqual(result["task"]["deadline_date"], moved_date.isoformat())
         self.assertEqual(result["task"]["start_time"], "14:30")
         self.assertEqual(server._get_user_schedule_tasks(1)[0].deadline_date, moved_date)
+
+    def test_task_reschedule_rejects_same_date_and_time(self) -> None:
+        due_date = date.today() + timedelta(days=2)
+        task = ScheduleTask(
+            id=9,
+            title="Повторить слова",
+            duration="30 мин",
+            deadline=server.WEEKDAYS[due_date.weekday()],
+            deadline_date=due_date,
+            start_time="08:45",
+            done=False,
+        )
+        server.save_schedule(server.ScheduleUpdate(tasks=[task]), {"id": 1})
+
+        with self.assertRaises(server.HTTPException) as error:
+            server.reschedule_task(
+                task.id,
+                TaskRescheduleRequest(deadline_date=due_date, start_time="08:45"),
+                {"id": 1},
+            )
+
+        self.assertEqual(error.exception.status_code, 422)
+        self.assertEqual(error.exception.detail, "Задача уже запланирована на это время")
 
     def test_task_time_actions_record_actual_duration_and_extra_time(self) -> None:
         task = ScheduleTask(

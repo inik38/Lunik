@@ -2025,12 +2025,14 @@ def _suggest_task_slots(
         first_minute = 8 * 60
         if day_offset == 0:
             current_minute = now.hour * 60 + now.minute
-            first_minute = max(first_minute, ((current_minute + 29) // 30) * 30)
+            first_minute = max(first_minute, (current_minute // 30 + 1) * 30)
 
-        for start_minute in range(first_minute, 21 * 60, 30):
-            if start_minute + duration > 21 * 60:
+        for start_minute in range(first_minute, 22 * 60 + 1, 30):
+            if start_minute + duration > 23 * 60:
                 continue
             start_time = f"{start_minute // 60:02d}:{start_minute % 60:02d}"
+            if candidate_date == task.deadline_date and start_time == task.start_time:
+                continue
             candidate = AssistantAddTask(
                 title=task.title,
                 duration=task.duration,
@@ -3083,6 +3085,11 @@ def reschedule_task(
         datetime_time.fromisoformat(update.start_time),
         tzinfo=timezone_info,
     )
+    if task.deadline_date == update.deadline_date and task.start_time == update.start_time:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Задача уже запланирована на это время",
+        )
     if start <= datetime.now(timezone_info):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,

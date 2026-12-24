@@ -1313,10 +1313,75 @@
   padding: 22px 0 0;
 }
 
+.reschedule-dialog {
+  overflow-y: auto;
+}
+
+.reschedule-current {
+  margin: 6px 0 0;
+  color: #9bb1d6;
+  font-size: 0.85rem;
+}
+
+.reschedule-section {
+  display: grid;
+  gap: 10px;
+  padding: 14px 24px 0;
+}
+
+.reschedule-section-title {
+  color: #9bb1d6;
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.reschedule-quick-actions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.reschedule-quick-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 10px 8px;
+  border: 1px solid rgba(112, 216, 166, 0.3);
+  border-radius: 12px;
+  background: rgba(57, 191, 164, 0.12);
+  color: #edf4ff;
+  font-size: 0.86rem;
+  cursor: pointer;
+}
+
+.reschedule-quick-btn span {
+  color: #9ee8c4;
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.reschedule-quick-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.reschedule-custom-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.9fr) auto;
+  align-items: end;
+  gap: 10px;
+}
+
+.reschedule-custom-fields .primary-btn {
+  white-space: nowrap;
+}
+
 .reschedule-slots {
   display: grid;
   gap: 10px;
-  padding: 18px 24px 0;
 }
 
 .reschedule-slot {
@@ -1343,12 +1408,28 @@
   opacity: 0.6;
 }
 
+.reschedule-section > .empty-events,
+.reschedule-dialog > .empty-events {
+  margin: 4px 0 0;
+}
+
 .reschedule-dialog > .empty-events {
   margin: 16px 24px 0;
 }
 
 .reschedule-dialog > .schedule-error {
   margin: 12px 24px 0;
+}
+
+@media (max-width: 560px) {
+  .reschedule-custom-fields {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .reschedule-custom-fields .primary-btn {
+    grid-column: 1 / -1;
+    width: 100%;
+  }
 }
 
 .calendar-day-header {
@@ -1418,6 +1499,11 @@
 .calendar-day-event.purple { background: rgba(141, 107, 255, 0.22); }
 .calendar-day-event.green { background: rgba(26, 188, 156, 0.18); }
 .calendar-day-event.orange { background: rgba(255, 159, 67, 0.18); }
+.calendar-day-event.completed { opacity: 0.72; }
+.calendar-day-event.completed .calendar-day-event-body > strong { text-decoration: line-through; }
+.calendar-day-event .event-actions {
+  margin-top: 4px;
+}
 
 .calendar-agenda {
   margin-top: 22px;
@@ -2506,4 +2592,34 @@ button:hover {
 
 .app-shell[data-theme="light"] .task-item.done .task-main strong {
   color: #64748b;
+}
+
+.app-shell[data-theme="light"] .reschedule-current,
+.app-shell[data-theme="light"] .reschedule-section-title,
+.app-shell[data-theme="light"] .manual-time-field {
+  color: #4f6078;
+}
+
+.app-shell[data-theme="light"] .reschedule-slot {
+  background: #eef3ff;
+  border-color: #c7d6ff;
+  color: #1f2d45;
+}
+
+.app-shell[data-theme="light"] .reschedule-slot span {
+  color: #3545a5;
+}
+
+.app-shell[data-theme="light"] .reschedule-quick-btn {
+  background: #eaf8f1;
+  border-color: #b4e2cb;
+  color: #1f2d45;
+}
+
+.app-shell[data-theme="light"] .reschedule-quick-btn span {
+  color: #16804b;
+}
+
+.app-shell[data-theme="light"] .calendar-day-event .event-actions button {
+  color: #3545a5;
 }
