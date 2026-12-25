@@ -43,6 +43,37 @@ SESSION_LIFETIME_SECONDS = 14 * 24 * 60 * 60
 PASSWORD_HASH_ROUNDS = 600_000
 COOKIE_SECURE_SETTING = os.getenv("LUNIK_AUTH_COOKIE_SECURE", "").strip().lower()
 COOKIE_SECURE = COOKIE_SECURE_SETTING not in {"0", "false", "no", "off"}
+
+
+def _should_use_secure_cookie(request: Request | None = None) -> bool:
+    setting = os.getenv("LUNIK_AUTH_COOKIE_SECURE", "").strip().lower()
+    if setting in {"0", "false", "no", "off"}:
+        return False
+    if request is None:
+        return setting not in {"0", "false", "no", "off"}
+
+    forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
+    if forwarded_proto == "https":
+        return True
+    if forwarded_proto == "http":
+        return False
+
+    forwarded = request.headers.get("forwarded", "")
+    forwarded_match = re.search(r"(?:^|[;,\s])proto=(https?)(?:[;,\s]|$)", forwarded, flags=re.IGNORECASE)
+    if forwarded_match:
+        return forwarded_match.group(1).lower() == "https"
+
+    if request.url.scheme.lower() == "https":
+        return True
+
+    origin = request.headers.get("origin", "").strip().lower()
+    referer = request.headers.get("referer", "").strip().lower()
+    if origin.startswith("https://") or referer.startswith("https://"):
+        return True
+    if origin.startswith("http://") or referer.startswith("http://"):
+        return False
+
+    return False
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("OPENROUTER_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv(
@@ -869,7 +900,7 @@ def user_response(user: sqlite3.Row) -> dict[str, object]:
     return {"username": user["username"], "onboarding_completed": bool(user["onboarding_completed"])}
 
 
-def create_session(user_id: int, response: Response) -> None:
+def create_session(user_id: int, response: Response, request: Request | None = None) -> None:
     token = secrets.token_urlsafe(32)
     expires_at = time.time() + SESSION_LIFETIME_SECONDS
     with connect_db() as connection:
@@ -883,20 +914,20 @@ def create_session(user_id: int, response: Response) -> None:
         key=SESSION_COOKIE,
         value=token,
         httponly=True,
-        secure=COOKIE_SECURE,
+        secure=_should_use_secure_cookie(request),
         samesite="lax",
         max_age=SESSION_LIFETIME_SECONDS,
         path="/",
     )
 
 
-def current_user(session_token: Annotated[str | None, Cookie(alias=SESSION_COOKIE)] = None) -> sqlite3.Row:
+def _lookup_session_user(session_token: str | None) -> sqlite3.Row | None:
     if not session_token:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Требуется войти в аккаунт")
+        return None
 
     token_hash = hashlib.sha256(session_token.encode("utf-8")).hexdigest()
     with connect_db() as connection:
-        user = connection.execute(
+        return connection.execute(
             """
             SELECT users.id, users.username, users.onboarding_completed
             FROM sessions
@@ -906,13 +937,19 @@ def current_user(session_token: Annotated[str | None, Cookie(alias=SESSION_COOKI
             (token_hash, time.time()),
         ).fetchone()
 
+
+def current_user(session_token: Annotated[str | None, Cookie(alias=SESSION_COOKIE)] = None) -> sqlite3.Row:
+    if not session_token:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Требуется войти в аккаунт")
+
+    user = _lookup_session_user(session_token)
     if user is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Сессия истекла. Войдите снова")
     return user
 
 
 @app.post("/api/register", status_code=status.HTTP_201_CREATED)
-def register(credentials: Credentials, response: Response) -> dict[str, object]:
+def register(credentials: Credentials, request: Request, response: Response) -> dict[str, object]:
     password_hash = hash_password(credentials.password)
     try:
         with connect_db() as connection:
@@ -924,12 +961,12 @@ def register(credentials: Credentials, response: Response) -> dict[str, object]:
     except sqlite3.IntegrityError as error:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Это имя пользователя уже занято") from error
 
-    create_session(user_id, response)
+    create_session(user_id, response, request=request)
     return {"user": {"username": credentials.username, "onboarding_completed": False}}
 
 
 @app.post("/api/login")
-def login(credentials: Credentials, response: Response) -> dict[str, object]:
+def login(credentials: Credentials, request: Request, response: Response) -> dict[str, object]:
     with connect_db() as connection:
         user = connection.execute(
             "SELECT id, username, password_hash, onboarding_completed FROM users WHERE username = ? COLLATE NOCASE",
@@ -939,12 +976,27 @@ def login(credentials: Credentials, response: Response) -> dict[str, object]:
     if user is None or not verify_password(credentials.password, user["password_hash"]):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Неверное имя пользователя или пароль")
 
-    create_session(user["id"], response)
+    create_session(user["id"], response, request=request)
     return {"user": user_response(user)}
 
 
 @app.get("/api/me")
-def get_current_user(user: Annotated[sqlite3.Row, Depends(current_user)]) -> dict[str, object]:
+def get_current_user(
+    request: Request,
+    response: Response,
+    session_token: Annotated[str | None, Cookie(alias=SESSION_COOKIE)] = None,
+) -> dict[str, object]:
+    user = _lookup_session_user(session_token)
+    if user is None:
+        if session_token:
+            response.delete_cookie(
+                key=SESSION_COOKIE,
+                path="/",
+                httponly=True,
+                secure=_should_use_secure_cookie(request),
+                samesite="lax",
+            )
+        return {"user": None}
     return {"user": user_response(user)}
 
 
@@ -3120,6 +3172,7 @@ def complete_onboarding(user: Annotated[sqlite3.Row, Depends(current_user)]) -> 
 
 @app.post("/api/logout", status_code=status.HTTP_204_NO_CONTENT)
 def logout(
+    request: Request,
     response: Response,
     session_token: Annotated[str | None, Cookie(alias=SESSION_COOKIE)] = None,
 ) -> None:
@@ -3127,7 +3180,13 @@ def logout(
         token_hash = hashlib.sha256(session_token.encode("utf-8")).hexdigest()
         with connect_db() as connection:
             connection.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
-    response.delete_cookie(key=SESSION_COOKIE, path="/", httponly=True, secure=COOKIE_SECURE, samesite="lax")
+    response.delete_cookie(
+        key=SESSION_COOKIE,
+        path="/",
+        httponly=True,
+        secure=_should_use_secure_cookie(request),
+        samesite="lax",
+    )
 
 
 if FRONTEND_DIST.is_dir():

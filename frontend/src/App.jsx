@@ -642,8 +642,13 @@ function App() {
         return data
       })
       .then(async (data) => {
-        const registration = await navigator.serviceWorker?.getRegistration('/service-worker.js')
-        const subscription = await registration?.pushManager.getSubscription()
+        let subscription = null
+        try {
+          const registration = await navigator.serviceWorker?.getRegistration('/service-worker.js')
+          subscription = await registration?.pushManager?.getSubscription()
+        } catch {
+          subscription = null
+        }
         const permissionGranted = 'Notification' in window && Notification.permission === 'granted'
         if (active) {
           setPushStatus({
@@ -1468,9 +1473,13 @@ function App() {
         permissionGranted: 'Notification' in window && Notification.permission === 'granted',
         error: '',
       }))
-      const registration = await navigator.serviceWorker?.getRegistration('/service-worker.js')
-      const subscription = await registration?.pushManager.getSubscription()
-      if (subscription) await subscription.unsubscribe()
+      try {
+        const registration = await navigator.serviceWorker?.getRegistration('/service-worker.js')
+        const subscription = await registration?.pushManager?.getSubscription()
+        if (subscription) await subscription.unsubscribe()
+      } catch {
+        // Ignore service worker cleanup errors in unsupported or restricted contexts.
+      }
     } catch (error) {
       setPushStatus((current) => ({
         ...current,
