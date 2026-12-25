@@ -1859,5 +1859,101 @@ class AssistantVoiceInputTests(unittest.TestCase):
         self.assertEqual(error.exception.status_code, 422)
 
 
+class SessionCookieAndAuthProbeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_directory = tempfile.TemporaryDirectory()
+        self.database_path = Path(self.temp_directory.name) / "test.sqlite3"
+        self.database_patch = patch("server.DATABASE_PATH", self.database_path)
+        self.database_patch.start()
+        server.initialize_database()
+
+    def tearDown(self) -> None:
+        self.database_patch.stop()
+        self.temp_directory.cleanup()
+
+    def _make_request(
+        self,
+        scheme: str = "http",
+        headers: dict[str, str] | None = None,
+    ) -> Request:
+        raw_headers = [
+            (key.lower().encode("latin-1"), value.encode("latin-1"))
+            for key, value in (headers or {}).items()
+        ]
+        return Request(
+            {
+                "type": "http",
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": scheme,
+                "path": "/api/me",
+                "raw_path": b"/api/me",
+                "query_string": b"",
+                "headers": raw_headers,
+            }
+        )
+
+    def test_get_current_user_returns_null_without_session_and_clears_stale_cookie(self) -> None:
+        response = server.Response()
+        result = server.get_current_user(self._make_request(), response, session_token=None)
+        self.assertEqual(result, {"user": None})
+        self.assertNotIn("set-cookie", response.headers)
+
+        stale_response = server.Response()
+        stale_result = server.get_current_user(self._make_request(), stale_response, session_token="invalid-token")
+        self.assertEqual(stale_result, {"user": None})
+        self.assertIn("lunik_session=", stale_response.headers.get("set-cookie", ""))
+
+    def test_get_current_user_returns_user_for_valid_session(self) -> None:
+        with server.connect_db() as connection:
+            cursor = connection.execute(
+                "INSERT INTO users (username, password_hash, onboarding_completed, created_at) VALUES (?, ?, 1, 0)",
+                ("alice", "hash"),
+            )
+            user_id = cursor.lastrowid
+
+        session_response = server.Response()
+        server.create_session(user_id, session_response, request=self._make_request())
+        cookie_header = session_response.headers["set-cookie"]
+        self.assertNotIn("Secure", cookie_header)
+        token = cookie_header.split("lunik_session=", 1)[1].split(";", 1)[0]
+
+        result = server.get_current_user(self._make_request(), server.Response(), session_token=token)
+        self.assertEqual(result, {"user": {"username": "alice", "onboarding_completed": True}})
+
+    def test_should_use_secure_cookie_respects_protocol_headers_and_env(self) -> None:
+        with patch.dict("os.environ", {"LUNIK_AUTH_COOKIE_SECURE": "true"}, clear=False):
+            self.assertFalse(server._should_use_secure_cookie(self._make_request(scheme="http")))
+            self.assertTrue(server._should_use_secure_cookie(self._make_request(scheme="https")))
+            self.assertTrue(
+                server._should_use_secure_cookie(
+                    self._make_request(scheme="http", headers={"X-Forwarded-Proto": "https"})
+                )
+            )
+            self.assertFalse(
+                server._should_use_secure_cookie(
+                    self._make_request(scheme="https", headers={"X-Forwarded-Proto": "http"})
+                )
+            )
+            self.assertTrue(
+                server._should_use_secure_cookie(
+                    self._make_request(scheme="http", headers={"Origin": "https://example.com"})
+                )
+            )
+            self.assertTrue(
+                server._should_use_secure_cookie(
+                    self._make_request(scheme="http", headers={"Forwarded": "for=1.2.3.4;proto=https"})
+                )
+            )
+
+        with patch.dict("os.environ", {"LUNIK_AUTH_COOKIE_SECURE": "false"}, clear=False):
+            self.assertFalse(server._should_use_secure_cookie(self._make_request(scheme="https")))
+            self.assertFalse(
+                server._should_use_secure_cookie(
+                    self._make_request(scheme="http", headers={"X-Forwarded-Proto": "https"})
+                )
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
