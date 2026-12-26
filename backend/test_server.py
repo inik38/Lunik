@@ -1859,5 +1859,15 @@ class AssistantVoiceInputTests(unittest.TestCase):
         self.assertEqual(error.exception.status_code, 422)
 
 
+class CredentialsValidationTests(unittest.TestCase):
+    def test_credentials_accepts_six_character_password(self) -> None:
+        credentials = server.Credentials(username="sergei", password="123456")
+        self.assertEqual(credentials.password, "123456")
+
+    def test_credentials_rejects_five_character_password(self) -> None:
+        with self.assertRaises(ValueError):
+            server.Credentials(username="sergei", password="12345")
+
+
 if __name__ == "__main__":
     unittest.main()

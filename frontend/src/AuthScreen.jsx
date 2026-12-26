@@ -96,12 +96,12 @@ function AuthScreen({ onAuthenticated, initialError = '' }) {
             id="auth-password"
             type="password"
             autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
-            minLength={12}
+            minLength={6}
             maxLength={128}
             required
             value={password}
             onChange={(event) => setPassword(event.target.value)}
-            placeholder="Не менее 12 символов"
+            placeholder="Не менее 6 символов"
           />
 
           {error && <p className="auth-error" role="alert">{error}</p>}
@@ -118,7 +118,7 @@ function AuthScreen({ onAuthenticated, initialError = '' }) {
           </button>
         </p>
         {mode === 'register' && (
-          <p className="auth-hint">Имя: латинские буквы, цифры, точка, дефис или _. Пароль — от 12 символов.</p>
+          <p className="auth-hint">Имя: латинские буквы, цифры, точка, дефис или _. Пароль — от 6 символов.</p>
         )}
       </section>
     </main>
