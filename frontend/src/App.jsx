@@ -204,16 +204,6 @@ const nextHalfHourSlot = (baseDate = new Date()) => {
 const isEventExcludedOnDate = (event, key) => (
   Array.isArray(event.excluded_dates) && event.excluded_dates.includes(key)
 )
-const getExcludedEventsForDate = (date, events) => {
-  const key = dateKey(date)
-  return events
-    .filter((event) => (
-      event.weekdays.includes(weekdayForDate(date))
-      && (!event.end_date || key <= event.end_date)
-      && isEventExcludedOnDate(event, key)
-    ))
-    .sort((left, right) => left.start.localeCompare(right.start))
-}
 const getBlocksForDate = (date, events, plannedBlocks, tasks = []) => {
   const key = dateKey(date)
   return [
@@ -472,7 +462,6 @@ function App() {
   )
   const todayBlocks = getBlocksForDate(todayDate, events, plannedBlocks, tasks)
   const selectedDayBlocks = getBlocksForDate(calendarDate, events, plannedBlocks, tasks)
-  const selectedDayExcludedEvents = getExcludedEventsForDate(calendarDate, events)
   const monthDays = useMemo(() => {
     const firstDay = new Date(calendarMonth.getFullYear(), calendarMonth.getMonth(), 1)
     const offset = (firstDay.getDay() + 6) % 7
@@ -1655,18 +1644,6 @@ function App() {
     await persistEvents(nextEvents)
   }
 
-  const handleRestoreEventOnDate = async (eventId, targetDateKey) => {
-    const nextEvents = events.map((event) => {
-      if (event.id !== eventId) return event
-      const existing = Array.isArray(event.excluded_dates) ? event.excluded_dates : []
-      return {
-        ...event,
-        excluded_dates: existing.filter((item) => item !== targetDateKey),
-      }
-    })
-    await persistEvents(nextEvents)
-  }
-
   const handleCompleteSchedule = async () => {
     if (
       eventsOwner !== user.username
@@ -1834,11 +1811,7 @@ function App() {
             </header>
             <div className="calendar-day-list">
               {selectedDayBlocks.length === 0 ? (
-                <p className="empty-events">
-                  {selectedDayExcludedEvents.length > 0
-                    ? 'На эту дату активных записей нет.'
-                    : 'На эту дату записей нет.'}
-                </p>
+                <p className="empty-events">На эту дату записей нет.</p>
               ) : (
                 selectedDayBlocks.map((block) => (
                   <article
@@ -1881,35 +1854,6 @@ function App() {
                     </div>
                   </article>
                 ))
-              )}
-              {selectedDayExcludedEvents.length > 0 && (
-                <div className="calendar-day-excluded-section">
-                  <h3 className="calendar-day-excluded-heading">Отменено на эту дату</h3>
-                  {selectedDayExcludedEvents.map((event) => (
-                    <article
-                      className={`calendar-day-event excluded ${categoryStyles[event.category]}`}
-                      key={`excluded-${event.id}`}
-                    >
-                      <div className="calendar-day-time">
-                        <strong>{event.start}</strong>
-                        <span>{event.end}</span>
-                      </div>
-                      <div className="calendar-day-event-body">
-                        <strong>{event.title}</strong>
-                        <span>{eventCategories[event.category]} · отменено на эту дату</span>
-                        <div className="event-actions">
-                          <button
-                            type="button"
-                            disabled={eventsOwner !== user.username || eventsStatus === 'loading' || eventsStatus === 'saving'}
-                            onClick={() => void handleRestoreEventOnDate(event.id, dateKey(calendarDate))}
-                          >
-                            Вернуть
-                          </button>
-                        </div>
-                      </div>
-                    </article>
-                  ))}
-                </div>
               )}
             </div>
           </section>
@@ -2634,7 +2578,6 @@ function App() {
                     {monthDays.map((date) => {
                       const key = dateKey(date)
                       const dayBlocks = getBlocksForDate(date, events, plannedBlocks, tasks)
-                      const excludedEvents = getExcludedEventsForDate(date, events)
                       const dayEntries = dayBlocks.map((block) => ({ kind: 'event', block }))
                       return (
                         <button
@@ -2642,8 +2585,8 @@ function App() {
                           type="button"
                           role="gridcell"
                           aria-pressed={key === dateKey(calendarDate)}
-                          aria-label={`${date.toLocaleDateString('ru-RU')}, записей: ${dayBlocks.length}${excludedEvents.length > 0 ? `, отменено: ${excludedEvents.length}` : ''}`}
-                          className={`month-day ${date.getMonth() !== calendarMonth.getMonth() ? 'outside-month' : ''} ${key === dateKey(calendarDate) ? 'selected' : ''} ${excludedEvents.length > 0 ? 'has-excluded' : ''}`}
+                          aria-label={`${date.toLocaleDateString('ru-RU')}, записей: ${dayBlocks.length}`}
+                          className={`month-day ${date.getMonth() !== calendarMonth.getMonth() ? 'outside-month' : ''} ${key === dateKey(calendarDate) ? 'selected' : ''}`}
                           onClick={() => {
                             setCalendarDate(date)
                             setCalendarDayOpen(true)
@@ -2657,14 +2600,6 @@ function App() {
                               </span>
                             ))}
                             {dayEntries.length > 2 && <span className="month-more">+{dayEntries.length - 2} ещё</span>}
-                            {excludedEvents.length > 0 && (
-                              <span
-                                className="month-excluded"
-                                title={excludedEvents.map((item) => item.title).join(', ')}
-                              >
-                                Отменено: {excludedEvents.length}
-                              </span>
-                            )}
                           </span>
                         </button>
                       )

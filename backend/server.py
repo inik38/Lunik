@@ -619,7 +619,10 @@ ASSISTANT_TOOLS = [
                 "Предложить исключить существующее повторяющееся событие на конкретные даты или диапазон дат "
                 "(например, на время каникул или отпуска), сохраняя событие во все остальные даты. "
                 "Используй event_id из context.events. Передай start_date и end_date (включительно) для диапазона "
-                "или список dates для отдельных дат в формате YYYY-MM-DD."
+                "или список dates для отдельных дат в формате YYYY-MM-DD. "
+                "Если пользователь просит убрать ВСЕ повторяющиеся события на эти даты (например, «все повторяющиеся события», "
+                "«все события», «все», «всё»), обязательно вызови этот инструмент для каждого event_id из context.events, "
+                "не ограничиваясь только школой или уроками."
             ),
             "parameters": {
                 "type": "object",
@@ -1798,6 +1801,60 @@ def _title_matches_text(title: str, text: str) -> bool:
     return False
 
 
+def _is_all_recurring_events_phrase(
+    message: str,
+    events: list[RecurringEvent] | None = None,
+) -> bool:
+    text = message.casefold()
+    if re.search(r"\b(?:задач\w*|блок\w*)", text):
+        return False
+    if not re.search(r"\b(?:все|всё|всех|all)\b", text):
+        return False
+
+    if re.search(
+        r"\b(?:вообще|абсолютно|короче|просто)\s+(?:все|всё|всех)\b"
+        r"|\bда,?\s+(?:все|всё|всех)\b"
+        r"|\b(?:все|всё|всех)\s+(?:подряд|без\s+исключени\w*|из\s+них|которые\s+есть|что\s+есть|остальн\w*)\b"
+        r"|\b(?:все|всё)\s+(?:из\s+)?расписани\w*",
+        text,
+    ):
+        return True
+
+    if re.search(
+        r"\b(?:удал\w*|убер\w*|убра\w*|отмен\w*|исключ\w*|remove|delete|cancel|exclude)\s+(?:все|всё|всех|all)"
+        r"(?=\s*(?:$|[.,!?;:]|\b(?:с|на|в|по|за|от|до|для|начиная|today|tomorrow|on|from|for)\b))",
+        text,
+    ):
+        return True
+
+    has_specific_category = bool(
+        re.search(
+            r"\b(?:школ\w*|урок\w*|трениров\w*|встреч\w*|сон|сна|сну|сном|подъ[её]м\w*|работ\w*|путеш\w*|дорог\w*)",
+            text,
+        )
+    )
+    has_specific_title = bool(
+        events and any(_title_matches_text(event.title, text) for event in events)
+    )
+
+    if (
+        re.search(
+            r"\b(?:все|всё|всех)\s+(?:мои\s+|эти\s+|этих\s+)?(?:повторяющ\w*\s+|постоянн\w*\s+)?(?:событ\w*|повторяющ\w*|постоянн\w*)",
+            text,
+        )
+        or re.search(r"\b(?:повторяющ\w*|постоянн\w*)\s+событ\w*\s+(?:все|всё)\b", text)
+        or re.search(r"\ball\s+(?:my\s+|the\s+)?(?:recurring\s+)?(?:events?|recurring)\b", text)
+    ):
+        if re.search(r"\b(?:повторяющ\w*|постоянн\w*|recurring)\b", text):
+            return True
+        return not has_specific_category and not has_specific_title
+
+    if re.search(r"\b(?:все|всё|всех)\s+(?:мои\s+|эти\s+|этих\s+)?занят\w*", text):
+        return not has_specific_category and not has_specific_title
+
+    return not has_specific_category and not has_specific_title
+
+
 def _is_recurring_event_delete_request(
     message: str,
     events: list[RecurringEvent] | None = None,
@@ -1808,12 +1865,16 @@ def _is_recurring_event_delete_request(
     )
     if not has_verb:
         return False
+    if re.search(r"\b(?:задач\w*|блок\w*)", text):
+        return False
     if re.search(
-        r"\b(?:событ|занят|школ|урок|трениров|встреч|сон|подъём|подъем|работ|путеш)",
+        r"\b(?:событ|занят|повторяющ|постоянн|школ|урок|трениров|встреч|сон|подъём|подъем|работ|путеш)",
         text,
     ):
         return True
-    if events and not re.search(r"\b(?:задач|блок)", text):
+    if _is_all_recurring_events_phrase(message, events):
+        return True
+    if events:
         return any(_title_matches_text(event.title, text) for event in events)
     return False
 
@@ -1822,6 +1883,8 @@ def _matching_recurring_events(
     message: str,
     events: list[RecurringEvent],
 ) -> list[RecurringEvent]:
+    if _is_all_recurring_events_phrase(message, events):
+        return events
     text = message.casefold()
     specific_matches = [
         event
@@ -1842,8 +1905,6 @@ def _matching_recurring_events(
         school_events = [event for event in events if event.category == "school"]
         if school_events:
             return school_events
-    if re.search(r"\b(?:все|всё|all)\b", text) and re.search(r"\b(?:событ|занят)", text):
-        return events
     return []
 
 
@@ -2329,7 +2390,7 @@ def _extract_dates_or_range_from_text(text: str, today: date) -> dict[str, objec
             return {"start_date": start.isoformat(), "end_date": end.isoformat()}
 
     multi_day_same_month = re.search(
-        rf"(\d{{1,2}}(?:\s*,\s*\d{{1,2}})*\s+и\s+\d{{1,2}})\s+({_MONTH_PATTERN})\w*(?:\s+(20\d{{2}}))?",
+        rf"(\d{{1,2}}(?:\s*,\s*\d{{1,2}})+(?:\s+и\s+\d{{1,2}})?|\d{{1,2}}\s+и\s+\d{{1,2}})\s+({_MONTH_PATTERN})\w*(?:\s+(20\d{{2}}))?",
         normalized,
     )
     if multi_day_same_month:
@@ -2364,10 +2425,13 @@ def _has_date_scope_cue(text: str) -> bool:
     normalized = text.casefold()
     return bool(
         re.search(
-            r"с\s+этих\s+дат|на\s+эти\s+даты|в\s+эти\s+даты|в\s+эти\s+дни|"
-            r"с\s+этих\s+чисел|на\s+эти\s+числа|"
+            r"(?:с|на|в)\s+эт(?:у|их|и)\s+(?:дат\w*|дн\w*|числ\w*|период\w*)|"
+            r"\bпо\s+дат(?:е|ам)\b|"
+            r"\b(?:с|на|в)\s+(?:конкретн\w*|определ[её]нн\w*|некотор\w*|выбранн\w*|каких-то)\s+дат\w*|"
             r"\b(?:на|в)\s+(?:каникул|праздник|отпуск)|"
-            r"(?:на|в)\s+этот\s+период|с\s+дат|на\s+дату|на\s+даты|с\s+каких-то\s+дат",
+            r"\bна\s+(?:несколько|пару)\s+дней\b|"
+            r"\bс\s+дат\b|\bна\s+дат(?:у|ы)\b|"
+            r"\b(?:on|for)\s+(?:specific\s+|these\s+)?dates?\b",
             normalized,
         )
     )
@@ -2389,6 +2453,68 @@ def _extract_exclusion_spec(
             if spec is not None:
                 return spec
     return None
+
+
+def _resolve_recurring_event_delete_followup(
+    messages: list[AssistantChatMessage],
+    events: list[RecurringEvent],
+    today: date,
+) -> tuple[list[RecurringEvent], dict[str, object] | None, bool, str] | None:
+    if len(messages) < 3 or messages[-1].role != "user" or messages[-2].role != "assistant":
+        return None
+    last_user_message = messages[-1].content
+    last_text = last_user_message.casefold()
+    if re.search(
+        r"\b(?:добав\w*|созда\w*|постав\w*|перенес\w*|сдвин\w*|измен\w*|отредактир\w*|отмет\w*|выполн\w*|состав\w*|спланир\w*|настрой\w*|покаж\w*|сколько|задач\w*|блок\w*|настройк\w*|уведомлен\w*)",
+        last_text,
+    ):
+        return None
+
+    prev_assistant = messages[-2].content.casefold()
+    if re.search(r"подготовил\s+(?:предложение|исключение|удаление)", prev_assistant):
+        return None
+    if not re.search(
+        r"уточни|конкретные\s+даты|доступные\s+события|нашёл\s+несколько|не\s+нашёл|какие|какое|каких|убрать|исключить|удалить|событ",
+        prev_assistant,
+    ):
+        return None
+
+    prev_users = [message.content for message in reversed(messages[:-1]) if message.role == "user"][:3]
+    initiating_user = next(
+        (message for message in prev_users if _is_recurring_event_delete_request(message, events)),
+        None,
+    )
+    if initiating_user is None:
+        return None
+
+    last_dates = _extract_dates_or_range_from_text(last_user_message, today)
+    last_is_all = _is_all_recurring_events_phrase(last_user_message, events)
+    last_matches = events if last_is_all else _matching_recurring_events(last_user_message, events)
+    if last_dates is None and not last_is_all and not last_matches:
+        return None
+
+    if last_is_all or last_matches:
+        target_text = last_user_message
+        matching_events = last_matches
+    else:
+        target_text = initiating_user
+        matching_events = _matching_recurring_events(initiating_user, events)
+
+    exclusion_spec = last_dates
+    if exclusion_spec is None:
+        for previous_message in prev_users:
+            spec = _extract_dates_or_range_from_text(previous_message, today)
+            if spec is not None:
+                exclusion_spec = spec
+                break
+
+    date_scoped = (
+        exclusion_spec is not None
+        or _has_date_scope_cue(last_user_message)
+        or _has_date_scope_cue(initiating_user)
+        or bool(re.search(r"исключ|конкретные\s+даты|выбранные\s+даты|на\s+эти\s+даты", prev_assistant))
+    )
+    return matching_events, exclusion_spec, date_scoped, target_text
 
 
 def _resolve_task_deadline_date(messages: list[AssistantChatMessage], today: date) -> date | None:
@@ -2522,28 +2648,42 @@ def assistant_chat(
         (message.content for message in reversed(request.messages) if message.role == "user"),
         "",
     )
+    delete_request: tuple[list[RecurringEvent], dict[str, object] | None, bool, str] | None = None
     if _is_recurring_event_delete_request(last_user_message, events):
         exclusion_spec = _extract_exclusion_spec(request.messages, today)
         date_scoped = exclusion_spec is not None or _has_date_scope_cue(last_user_message)
+        delete_request = (
+            _matching_recurring_events(last_user_message, events),
+            exclusion_spec,
+            date_scoped,
+            last_user_message,
+        )
+    else:
+        delete_request = _resolve_recurring_event_delete_followup(request.messages, events, today)
+
+    if delete_request is not None:
+        matching_events, exclusion_spec, date_scoped, target_text = delete_request
         if date_scoped and exclusion_spec is None:
             return {
                 "message": "Уточни конкретные даты или диапазон (например, «с 31 декабря по 10 января»), на которые нужно убрать постоянные события.",
                 "proposals": [],
                 "model": "local",
             }
-        matching_events = _matching_recurring_events(last_user_message, events)
         if not matching_events:
             event_names = ", ".join(f"«{event.title}»" for event in events)
             message = (
                 "Не нашёл подходящее постоянное событие. "
-                f"Доступные события: {event_names}." if event_names
+                f"Доступные события: {event_names}. Уточни название или напиши «все»." if event_names
                 else "Постоянных событий пока нет."
             )
             return {"message": message, "proposals": [], "model": "local"}
         if exclusion_spec is not None:
-            if len(matching_events) > 1 and not re.search(
-                r"\b(?:все|всё|all|уроки|занятия|события|тренировки|встречи)\b",
-                last_user_message.casefold(),
+            if len(matching_events) > 1 and not (
+                _is_all_recurring_events_phrase(target_text, events)
+                or re.search(
+                    r"\b(?:все|всё|всех|all|уроки|занятия|события|тренировки|встречи|повторяющиеся|постоянные)\b",
+                    target_text.casefold(),
+                )
             ):
                 names = ", ".join(f"«{event.title}»" for event in matching_events)
                 return {
@@ -2564,7 +2704,10 @@ def assistant_chat(
                 "proposals": proposals,
                 "model": "local",
             }
-        if len(matching_events) > 1 and not re.search(r"\b(?:все|всё|all)\b", last_user_message.casefold()):
+        if len(matching_events) > 1 and not (
+            _is_all_recurring_events_phrase(target_text, events)
+            or re.search(r"\b(?:все|всё|всех|all)\b", target_text.casefold())
+        ):
             names = ", ".join(f"«{event.title}»" for event in matching_events)
             return {
                 "message": f"Нашёл несколько подходящих событий: {names}. Уточни, какое удалить.",
@@ -2637,6 +2780,7 @@ def assistant_chat(
                 "убрать или отменить повторяющееся событие (например, уроки или школу) только на конкретные даты "
                 "или период (например, на каникулы с 31 декабря по 10 января), обязательно используй "
                 "exclude_recurring_event_dates с event_id из context.events, НЕ delete_recurring_event. "
+                "Если пользователь просит убрать или отменить ВСЕ повторяющиеся/постоянные события (например, «все повторяющиеся события», «все события», «все», «всё») на указанные даты или период, обязательно вызови exclude_recurring_event_dates для КАЖДОГО события из context.events без исключений, а не только для школы или уроков. "
                 "Для полного удаления повторяющегося события со всего расписания навсегда используй "
                 "delete_recurring_event, а для редактирования — edit_recurring_event. Не заменяй удаление отметкой о выполнении. "
                 "Для удаления используй id существующей записи из контекста. "
@@ -2772,6 +2916,43 @@ def assistant_chat(
                 "arguments": validated_arguments,
             }
         )
+
+    if (
+        proposals
+        and all(proposal["action"] == "exclude_recurring_event_dates" for proposal in proposals)
+        and len({proposal["arguments"]["event_id"] for proposal in proposals}) < len(events)
+    ):
+        user_messages = [message.content for message in reversed(request.messages) if message.role == "user"]
+        asked_for_all = bool(user_messages and _is_all_recurring_events_phrase(user_messages[0], events))
+        if (
+            not asked_for_all
+            and len(user_messages) >= 2
+            and _extract_dates_or_range_from_text(user_messages[0], today) is not None
+            and not _matching_recurring_events(user_messages[0], events)
+        ):
+            asked_for_all = _is_all_recurring_events_phrase(user_messages[1], events)
+        if asked_for_all:
+            date_specs = [
+                {key: value for key, value in proposal["arguments"].items() if key != "event_id"}
+                for proposal in proposals
+            ]
+            unique_specs = {json.dumps(spec, sort_keys=True) for spec in date_specs}
+            if len(unique_specs) == 1:
+                shared_date_spec = date_specs[0]
+                existing_by_event_id = {
+                    proposal["arguments"]["event_id"]: proposal
+                    for proposal in proposals
+                }
+                proposals = [
+                    existing_by_event_id[event.id]
+                    if event.id in existing_by_event_id
+                    else {
+                        "id": uuid.uuid4().hex,
+                        "action": "exclude_recurring_event_dates",
+                        "arguments": {"event_id": event.id, **shared_date_spec},
+                    }
+                    for event in events
+                ]
 
     if proposals:
         content = "Подготовил предложение. Проверь его и подтверди, если всё верно."
