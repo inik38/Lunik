@@ -630,6 +630,212 @@ class AssistantScheduleTests(unittest.TestCase):
         self.assertEqual(edit_tool["properties"]["event_id"]["minimum"], 1)
         self.assertEqual(delete_tool["properties"]["event_id"]["minimum"], 1)
 
+    def test_exclude_recurring_event_dates_tool_is_registered(self) -> None:
+        exclude_tool = next(
+            tool for tool in ASSISTANT_TOOLS
+            if tool["function"]["name"] == "exclude_recurring_event_dates"
+        )["function"]["parameters"]
+
+        self.assertIn("event_id", exclude_tool["required"])
+        self.assertEqual(exclude_tool["properties"]["start_date"]["format"], "date")
+        self.assertEqual(exclude_tool["properties"]["end_date"]["format"], "date")
+        self.assertEqual(exclude_tool["properties"]["dates"]["type"], "array")
+        self.assertIn("exclude_recurring_event_dates", server.ASSISTANT_ACTION_MODELS)
+
+    def test_assistant_excludes_recurring_lessons_for_holiday_date_range_without_deleting_event(self) -> None:
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                current = cls(2026, 12, 26, 10, 0)
+                return current.replace(tzinfo=tz) if tz else current
+
+        lesson = RecurringEvent(
+            id=5,
+            title="Математика",
+            category="lesson",
+            weekdays=["Пн", "Вт", "Ср", "Чт", "Пт"],
+            start="09:00",
+            end="10:00",
+        )
+        physics = RecurringEvent(
+            id=6,
+            title="Физика",
+            category="lesson",
+            weekdays=["Ср", "Пт"],
+            start="11:00",
+            end="12:00",
+        )
+        with (
+            patch("server.ZoneInfo", return_value=timezone.utc),
+            patch("server.datetime", FixedDateTime),
+            patch("server._get_user_schedule_tasks", return_value=[]),
+            patch("server._get_user_recurring_events", return_value=[lesson, physics]),
+            patch("server._gemini_chat_completion") as completion,
+        ):
+            result = assistant_chat(
+                make_request(
+                    "У меня новогодние каникулы с 31 декабря по 10 января. Удали с этих дат все мои уроки.",
+                    events=[lesson, physics],
+                ),
+                {"id": 1},
+            )
+
+        self.assertEqual(len(result["proposals"]), 2)
+        self.assertEqual(
+            [proposal["action"] for proposal in result["proposals"]],
+            ["exclude_recurring_event_dates", "exclude_recurring_event_dates"],
+        )
+        self.assertEqual(
+            [proposal["arguments"] for proposal in result["proposals"]],
+            [
+                {"event_id": 5, "start_date": "2026-12-31", "end_date": "2027-01-10"},
+                {"event_id": 6, "start_date": "2026-12-31", "end_date": "2027-01-10"},
+            ],
+        )
+        self.assertIn("исключение постоянных событий", result["message"])
+        completion.assert_not_called()
+
+    def test_assistant_excludes_recurring_event_using_previous_turn_holiday_dates(self) -> None:
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                current = cls(2026, 12, 26, 10, 0)
+                return current.replace(tzinfo=tz) if tz else current
+
+        lesson = RecurringEvent(
+            id=5,
+            title="Английский",
+            category="lesson",
+            weekdays=["Пн", "Ср"],
+            start="15:00",
+            end="16:00",
+        )
+        request = AssistantChatRequest(
+            messages=[
+                AssistantChatMessage(role="user", content="У меня каникулы с 31 декабря по 10 января."),
+                AssistantChatMessage(role="assistant", content="Хорошо, учту."),
+                AssistantChatMessage(role="user", content="Удали с этих дат мои уроки."),
+            ],
+            context=AssistantContext(
+                tasks=[],
+                events=[lesson],
+                settings=UserSettings(
+                    timezone="UTC",
+                    preferred_study_time="any",
+                    schedule_flexibility="medium",
+                    preferred_workload="medium",
+                    planning_notes="",
+                ),
+                planned_blocks=[],
+            ),
+        )
+        with (
+            patch("server.ZoneInfo", return_value=timezone.utc),
+            patch("server.datetime", FixedDateTime),
+            patch("server._get_user_schedule_tasks", return_value=[]),
+            patch("server._get_user_recurring_events", return_value=[lesson]),
+            patch("server._gemini_chat_completion") as completion,
+        ):
+            result = assistant_chat(request, {"id": 1})
+
+        self.assertEqual(len(result["proposals"]), 1)
+        self.assertEqual(result["proposals"][0]["action"], "exclude_recurring_event_dates")
+        self.assertEqual(
+            result["proposals"][0]["arguments"],
+            {"event_id": 5, "start_date": "2026-12-31", "end_date": "2027-01-10"},
+        )
+        completion.assert_not_called()
+
+    def test_assistant_asks_for_dates_instead_of_deleting_when_date_cue_has_no_dates(self) -> None:
+        lesson = RecurringEvent(
+            id=5,
+            title="Английский",
+            category="lesson",
+            weekdays=["Пн", "Ср"],
+            start="15:00",
+            end="16:00",
+        )
+        with (
+            patch("server.ZoneInfo", return_value=timezone.utc),
+            patch("server._get_user_schedule_tasks", return_value=[]),
+            patch("server._get_user_recurring_events", return_value=[lesson]),
+            patch("server._gemini_chat_completion") as completion,
+        ):
+            result = assistant_chat(
+                make_request("Удали мои уроки на каникулы", events=[lesson]),
+                {"id": 1},
+            )
+
+        self.assertEqual(result["proposals"], [])
+        self.assertIn("Уточни конкретные даты", result["message"])
+        completion.assert_not_called()
+
+    def test_assistant_excludes_recurring_event_for_single_date_and_same_month_range(self) -> None:
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                current = cls(2026, 12, 26, 10, 0)
+                return current.replace(tzinfo=tz) if tz else current
+
+        lesson = RecurringEvent(
+            id=3,
+            title="История",
+            category="lesson",
+            weekdays=["Вт", "Чт"],
+            start="10:00",
+            end="11:00",
+        )
+        with (
+            patch("server.ZoneInfo", return_value=timezone.utc),
+            patch("server.datetime", FixedDateTime),
+            patch("server._get_user_schedule_tasks", return_value=[]),
+            patch("server._get_user_recurring_events", return_value=[lesson]),
+            patch("server._gemini_chat_completion"),
+        ):
+            single = assistant_chat(make_request("Убери уроки на 15.01", events=[lesson]), {"id": 1})
+            same_month = assistant_chat(
+                make_request("Отмени уроки с 5 по 10 января", events=[lesson]),
+                {"id": 1},
+            )
+
+        self.assertEqual(
+            single["proposals"][0]["arguments"],
+            {"event_id": 3, "dates": ["2027-01-15"]},
+        )
+        self.assertEqual(
+            same_month["proposals"][0]["arguments"],
+            {"event_id": 3, "start_date": "2027-01-05", "end_date": "2027-01-10"},
+        )
+
+    def test_excluded_dates_do_not_conflict_with_tasks_or_planned_blocks(self) -> None:
+        event = RecurringEvent(
+            id=1,
+            title="Математика",
+            category="lesson",
+            weekdays=["Ср"],
+            start="09:00",
+            end="10:00",
+            excluded_dates=[date(2027, 1, 6)],
+        )
+        task_on_excluded_day = AssistantAddTask(
+            title="Погулять",
+            duration="30 минут",
+            deadline_date=date(2027, 1, 6),
+            start_time="09:15",
+        )
+        task_on_regular_day = AssistantAddTask(
+            title="Погулять",
+            duration="30 минут",
+            deadline_date=date(2027, 1, 13),
+            start_time="09:15",
+        )
+
+        self.assertIsNone(_find_task_time_conflict(task_on_excluded_day, [], [event], []))
+        self.assertEqual(
+            _find_task_time_conflict(task_on_regular_day, [], [event], []),
+            ("событие", "Математика"),
+        )
+
 
 class AssistantScheduleMutationTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -1082,6 +1288,85 @@ class AssistantScheduleMutationTests(unittest.TestCase):
 
         server.save_recurring_events(RecurringEventUpdate(events=[]), {"id": 1})
         self.assertEqual(server.get_schedule_completion({"id": 1}), {"completed": False})
+
+    def test_apply_exclude_recurring_event_dates_persists_and_merges_excluded_dates(self) -> None:
+        with database_connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO recurring_events (
+                    user_id, event_id, title, category, weekdays_json, start_time, end_time,
+                    end_date, excluded_dates_json
+                ) VALUES (1, 1, 'Математика', 'lesson', ?, '09:00', '10:00', NULL, ?)
+                """,
+                (json.dumps(["Пн", "Вт", "Ср", "Чт", "Пт"]), json.dumps(["2026-12-30"])),
+            )
+
+        result = apply_assistant_action(
+            AssistantActionRequest(
+                action="exclude_recurring_event_dates",
+                arguments={
+                    "event_id": 1,
+                    "start_date": "2026-12-31",
+                    "end_date": "2027-01-02",
+                },
+            ),
+            {"id": 1},
+        )
+
+        self.assertTrue(result["saved"])
+        self.assertEqual(
+            result["event"]["excluded_dates"],
+            ["2026-12-30", "2026-12-31", "2027-01-01", "2027-01-02"],
+        )
+        loaded = server.get_recurring_events({"id": 1})["events"]
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(
+            loaded[0]["excluded_dates"],
+            ["2026-12-30", "2026-12-31", "2027-01-01", "2027-01-02"],
+        )
+        with database_connection() as connection:
+            server._check_planned_block_conflicts(
+                connection,
+                1,
+                [
+                    PlannedBlock(
+                        title="Отдых",
+                        date=date(2027, 1, 1),
+                        start="09:00",
+                        end="10:00",
+                    )
+                ],
+            )
+
+    def test_edit_recurring_event_preserves_existing_excluded_dates_when_omitted(self) -> None:
+        with database_connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO recurring_events (
+                    user_id, event_id, title, category, weekdays_json, start_time, end_time,
+                    end_date, excluded_dates_json
+                ) VALUES (1, 1, 'Математика', 'lesson', ?, '09:00', '10:00', NULL, ?)
+                """,
+                (json.dumps(["Пн", "Ср"]), json.dumps(["2026-12-31", "2027-01-01"])),
+            )
+
+        result = apply_assistant_action(
+            AssistantActionRequest(
+                action="edit_recurring_event",
+                arguments={
+                    "event_id": 1,
+                    "title": "Алгебра",
+                    "category": "lesson",
+                    "weekdays": ["Пн", "Ср"],
+                    "start": "10:00",
+                    "end": "11:00",
+                },
+            ),
+            {"id": 1},
+        )
+
+        self.assertEqual(result["event"]["title"], "Алгебра")
+        self.assertEqual(result["event"]["excluded_dates"], ["2026-12-31", "2027-01-01"])
 
 
 class ReminderScheduleTests(unittest.TestCase):

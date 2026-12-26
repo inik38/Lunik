@@ -1212,6 +1212,25 @@
   color: #a9bad7;
 }
 
+.month-day.has-excluded {
+  border-color: rgba(255, 179, 102, 0.32);
+  background: rgba(255, 159, 67, 0.05);
+}
+
+.month-excluded {
+  display: block;
+  min-width: 0;
+  padding: 2px 4px;
+  border: 1px dashed rgba(255, 179, 102, 0.45);
+  border-radius: 5px;
+  color: #f6c992;
+  font-size: 0.62rem;
+  line-height: 1.2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .calendar-hint {
   margin: 10px 0 0;
   color: #8d9db9;
@@ -1501,6 +1520,29 @@
 .calendar-day-event.orange { background: rgba(255, 159, 67, 0.18); }
 .calendar-day-event.completed { opacity: 0.72; }
 .calendar-day-event.completed .calendar-day-event-body > strong { text-decoration: line-through; }
+.calendar-day-event.excluded {
+  border-style: dashed;
+  border-color: rgba(255, 179, 102, 0.4);
+  background: rgba(255, 159, 67, 0.08);
+  opacity: 0.78;
+}
+.calendar-day-event.excluded .calendar-day-event-body > strong {
+  text-decoration: line-through;
+}
+.calendar-day-excluded-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 12px;
+  border-top: 1px dashed rgba(255, 255, 255, 0.14);
+}
+.calendar-day-excluded-heading {
+  margin: 0;
+  color: #f6c992;
+  font-size: 0.82rem;
+  font-weight: 600;
+}
 .calendar-day-event .event-actions {
   margin-top: 4px;
 }
@@ -1672,6 +1714,17 @@
 .message.bot.strong {
   background: rgba(100, 121, 255, 0.18);
   border: 1px solid rgba(120, 150, 255, 0.26);
+}
+
+.proposal-batch-actions {
+  display: flex;
+  justify-content: flex-start;
+  margin-top: 2px;
+}
+
+.proposal-batch-actions .primary-btn {
+  padding: 7px 12px;
+  font-size: 0.78rem;
 }
 
 .proposal-card {
@@ -2475,6 +2528,17 @@ button:hover {
     display: none;
   }
 
+  .month-excluded {
+    width: 6px;
+    height: 6px;
+    flex: 0 0 6px;
+    padding: 0;
+    border: 1px solid #f6a552;
+    border-radius: 50%;
+    background: transparent;
+    font-size: 0;
+  }
+
   .calendar-toolbar {
     flex-wrap: wrap;
   }
@@ -2622,4 +2686,27 @@ button:hover {
 
 .app-shell[data-theme="light"] .calendar-day-event .event-actions button {
   color: #3545a5;
+}
+
+.app-shell[data-theme="light"] .month-day.has-excluded {
+  border-color: rgba(196, 114, 24, 0.38);
+  background: rgba(255, 159, 67, 0.08);
+}
+
+.app-shell[data-theme="light"] .month-excluded {
+  border-color: rgba(196, 114, 24, 0.5);
+  color: #9a4f0a;
+}
+
+.app-shell[data-theme="light"] .calendar-day-excluded-section {
+  border-top-color: #dce3ed;
+}
+
+.app-shell[data-theme="light"] .calendar-day-excluded-heading {
+  color: #9a4f0a;
+}
+
+.app-shell[data-theme="light"] .calendar-day-event.excluded {
+  background-color: #fff6ea;
+  border-color: rgba(196, 114, 24, 0.42);
 }
