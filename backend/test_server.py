@@ -836,6 +836,289 @@ class AssistantScheduleTests(unittest.TestCase):
             ("событие", "Математика"),
         )
 
+    def test_assistant_excludes_all_recurring_events_across_categories_on_dates(self) -> None:
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                current = cls(2026, 12, 26, 10, 0)
+                return current.replace(tzinfo=tz) if tz else current
+
+        events = [
+            RecurringEvent(id=1, title="Школа", category="school", weekdays=["Пн", "Вт", "Ср", "Чт", "Пт"], start="08:00", end="14:00"),
+            RecurringEvent(id=2, title="Английский", category="lesson", weekdays=["Вт", "Чт"], start="16:00", end="17:00"),
+            RecurringEvent(id=3, title="Тренировка", category="training", weekdays=["Пн", "Ср", "Пт"], start="18:00", end="19:30"),
+            RecurringEvent(id=4, title="Сон", category="sleep", weekdays=["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"], start="23:00", end="07:00"),
+            RecurringEvent(id=5, title="Подъём", category="wake", weekdays=["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"], start="07:00", end="07:30"),
+        ]
+        with (
+            patch("server.ZoneInfo", return_value=timezone.utc),
+            patch("server.datetime", FixedDateTime),
+            patch("server._get_user_schedule_tasks", return_value=[]),
+            patch("server._get_user_recurring_events", return_value=events),
+            patch("server._gemini_chat_completion") as completion,
+        ):
+            result = assistant_chat(
+                make_request(
+                    "Удали все повторяющиеся события с 31 декабря по 10 января",
+                    events=events,
+                ),
+                {"id": 1},
+            )
+
+        self.assertEqual(
+            [proposal["action"] for proposal in result["proposals"]],
+            ["exclude_recurring_event_dates"] * 5,
+        )
+        self.assertEqual(
+            [proposal["arguments"] for proposal in result["proposals"]],
+            [
+                {"event_id": event.id, "start_date": "2026-12-31", "end_date": "2027-01-10"}
+                for event in events
+            ],
+        )
+        completion.assert_not_called()
+
+    def test_assistant_asks_dates_for_po_datam_and_excludes_all_events_on_followup(self) -> None:
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                current = cls(2026, 12, 26, 10, 0)
+                return current.replace(tzinfo=tz) if tz else current
+
+        events = [
+            RecurringEvent(id=1, title="Школа", category="school", weekdays=["Пн", "Вт", "Ср", "Чт", "Пт"], start="08:00", end="14:00"),
+            RecurringEvent(id=2, title="Английский", category="lesson", weekdays=["Вт", "Чт"], start="16:00", end="17:00"),
+            RecurringEvent(id=3, title="Тренировка", category="training", weekdays=["Пн", "Ср", "Пт"], start="18:00", end="19:30"),
+            RecurringEvent(id=4, title="Сон", category="sleep", weekdays=["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"], start="23:00", end="07:00"),
+            RecurringEvent(id=5, title="Подъём", category="wake", weekdays=["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"], start="07:00", end="07:30"),
+        ]
+        with (
+            patch("server.ZoneInfo", return_value=timezone.utc),
+            patch("server.datetime", FixedDateTime),
+            patch("server._get_user_schedule_tasks", return_value=[]),
+            patch("server._get_user_recurring_events", return_value=events),
+            patch("server._gemini_chat_completion") as completion,
+        ):
+            first = assistant_chat(
+                make_request("Удали все повторяющиеся события по датам", events=events),
+                {"id": 1},
+            )
+            followup_request = AssistantChatRequest(
+                messages=[
+                    AssistantChatMessage(role="user", content="Удали все повторяющиеся события по датам"),
+                    AssistantChatMessage(role="assistant", content=first["message"]),
+                    AssistantChatMessage(role="user", content="29, 30, 31 декабря"),
+                ],
+                context=AssistantContext(
+                    tasks=[],
+                    events=events,
+                    settings=UserSettings(
+                        timezone="UTC",
+                        preferred_study_time="any",
+                        schedule_flexibility="medium",
+                        preferred_workload="medium",
+                        planning_notes="",
+                    ),
+                    planned_blocks=[],
+                ),
+            )
+            second = assistant_chat(followup_request, {"id": 1})
+
+        self.assertEqual(first["proposals"], [])
+        self.assertIn("Уточни конкретные даты", first["message"])
+        self.assertEqual(
+            [proposal["action"] for proposal in second["proposals"]],
+            ["exclude_recurring_event_dates"] * 5,
+        )
+        self.assertEqual(
+            [proposal["arguments"] for proposal in second["proposals"]],
+            [
+                {"event_id": event.id, "dates": ["2026-12-29", "2026-12-30", "2026-12-31"]}
+                for event in events
+            ],
+        )
+        completion.assert_not_called()
+
+    def test_assistant_excludes_all_events_when_user_replies_vse_after_clarification(self) -> None:
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                current = cls(2026, 12, 26, 10, 0)
+                return current.replace(tzinfo=tz) if tz else current
+
+        events = [
+            RecurringEvent(id=1, title="Школа", category="school", weekdays=["Пн", "Вт", "Ср", "Чт", "Пт"], start="08:00", end="14:00"),
+            RecurringEvent(id=2, title="Английский", category="lesson", weekdays=["Вт", "Чт"], start="16:00", end="17:00"),
+            RecurringEvent(id=3, title="Тренировка", category="training", weekdays=["Пн", "Ср", "Пт"], start="18:00", end="19:30"),
+        ]
+        request = AssistantChatRequest(
+            messages=[
+                AssistantChatMessage(role="user", content="Удали повторяющиеся события с 31 декабря по 10 января"),
+                AssistantChatMessage(role="assistant", content="Нашёл несколько событий. Уточни, какое исключить на выбранные даты."),
+                AssistantChatMessage(role="user", content="все"),
+            ],
+            context=AssistantContext(
+                tasks=[],
+                events=events,
+                settings=UserSettings(
+                    timezone="UTC",
+                    preferred_study_time="any",
+                    schedule_flexibility="medium",
+                    preferred_workload="medium",
+                    planning_notes="",
+                ),
+                planned_blocks=[],
+            ),
+        )
+        with (
+            patch("server.ZoneInfo", return_value=timezone.utc),
+            patch("server.datetime", FixedDateTime),
+            patch("server._get_user_schedule_tasks", return_value=[]),
+            patch("server._get_user_recurring_events", return_value=events),
+            patch("server._gemini_chat_completion") as completion,
+        ):
+            result = assistant_chat(request, {"id": 1})
+
+        self.assertEqual(
+            [proposal["arguments"] for proposal in result["proposals"]],
+            [
+                {"event_id": event.id, "start_date": "2026-12-31", "end_date": "2027-01-10"}
+                for event in events
+            ],
+        )
+        completion.assert_not_called()
+
+    def test_assistant_excludes_all_events_even_when_examples_mentioned_with_all(self) -> None:
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                current = cls(2026, 12, 26, 10, 0)
+                return current.replace(tzinfo=tz) if tz else current
+
+        events = [
+            RecurringEvent(id=1, title="Школа", category="school", weekdays=["Пн", "Вт", "Ср", "Чт", "Пт"], start="08:00", end="14:00"),
+            RecurringEvent(id=2, title="Английский", category="lesson", weekdays=["Вт", "Чт"], start="16:00", end="17:00"),
+            RecurringEvent(id=3, title="Тренировка", category="training", weekdays=["Пн", "Ср", "Пт"], start="18:00", end="19:30"),
+            RecurringEvent(id=4, title="Сон", category="sleep", weekdays=["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"], start="23:00", end="07:00"),
+        ]
+        with (
+            patch("server.ZoneInfo", return_value=timezone.utc),
+            patch("server.datetime", FixedDateTime),
+            patch("server._get_user_schedule_tasks", return_value=[]),
+            patch("server._get_user_recurring_events", return_value=events),
+            patch("server._gemini_chat_completion") as completion,
+        ):
+            result = assistant_chat(
+                make_request(
+                    "У меня там уроки школа, английский и вообще все — убери с 31 декабря по 10 января",
+                    events=events,
+                ),
+                {"id": 1},
+            )
+
+        self.assertEqual(
+            [proposal["arguments"]["event_id"] for proposal in result["proposals"]],
+            [1, 2, 3, 4],
+        )
+        completion.assert_not_called()
+
+    def test_assistant_expands_partial_gemini_exclusion_proposals_when_user_asked_for_all(self) -> None:
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                current = cls(2026, 12, 26, 10, 0)
+                return current.replace(tzinfo=tz) if tz else current
+
+        events = [
+            RecurringEvent(id=1, title="Школа", category="school", weekdays=["Пн", "Вт", "Ср", "Чт", "Пт"], start="08:00", end="14:00"),
+            RecurringEvent(id=2, title="Английский", category="lesson", weekdays=["Вт", "Чт"], start="16:00", end="17:00"),
+            RecurringEvent(id=3, title="Тренировка", category="training", weekdays=["Пн", "Ср", "Пт"], start="18:00", end="19:30"),
+            RecurringEvent(id=4, title="Сон", category="sleep", weekdays=["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"], start="23:00", end="07:00"),
+        ]
+        completion_result = {
+            "content": "Подготовил предложение.",
+            "tool_calls": [
+                {
+                    "function": {
+                        "name": "exclude_recurring_event_dates",
+                        "arguments": json.dumps({"event_id": 1, "start_date": "2027-01-05", "end_date": "2027-01-07"}),
+                    }
+                },
+                {
+                    "function": {
+                        "name": "exclude_recurring_event_dates",
+                        "arguments": json.dumps({"event_id": 2, "start_date": "2027-01-05", "end_date": "2027-01-07"}),
+                    }
+                },
+            ],
+        }
+        with (
+            patch("server.ZoneInfo", return_value=timezone.utc),
+            patch("server.datetime", FixedDateTime),
+            patch("server._get_user_schedule_tasks", return_value=[]),
+            patch("server._get_user_recurring_events", return_value=events),
+            patch("server._gemini_chat_completion", return_value=completion_result) as completion,
+        ):
+            result = assistant_chat(
+                make_request(
+                    "Сделай так, чтобы с 5 по 7 января не было вообще всех событий",
+                    events=events,
+                ),
+                {"id": 1},
+            )
+
+        completion.assert_called_once()
+        self.assertEqual(
+            [proposal["action"] for proposal in result["proposals"]],
+            ["exclude_recurring_event_dates"] * 4,
+        )
+        self.assertEqual(
+            [proposal["arguments"] for proposal in result["proposals"]],
+            [
+                {"event_id": event.id, "start_date": "2027-01-05", "end_date": "2027-01-07"}
+                for event in events
+            ],
+        )
+
+    def test_specific_category_all_phrase_still_filters_to_that_category(self) -> None:
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                current = cls(2026, 12, 26, 10, 0)
+                return current.replace(tzinfo=tz) if tz else current
+
+        events = [
+            RecurringEvent(id=1, title="Школа", category="school", weekdays=["Пн", "Вт", "Ср", "Чт", "Пт"], start="08:00", end="14:00"),
+            RecurringEvent(id=2, title="Английский", category="lesson", weekdays=["Вт", "Чт"], start="16:00", end="17:00"),
+            RecurringEvent(id=3, title="Тренировка", category="training", weekdays=["Пн", "Ср", "Пт"], start="18:00", end="19:30"),
+            RecurringEvent(id=4, title="Сон", category="sleep", weekdays=["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"], start="23:00", end="07:00"),
+        ]
+        with (
+            patch("server.ZoneInfo", return_value=timezone.utc),
+            patch("server.datetime", FixedDateTime),
+            patch("server._get_user_schedule_tasks", return_value=[]),
+            patch("server._get_user_recurring_events", return_value=events),
+            patch("server._gemini_chat_completion") as completion,
+        ):
+            lessons_only = assistant_chat(
+                make_request("Удали с 31 декабря по 10 января все мои уроки", events=events),
+                {"id": 1},
+            )
+            school_only = assistant_chat(
+                make_request("Удали все занятия школа с расписания", events=events),
+                {"id": 1},
+            )
+
+        self.assertEqual(
+            [proposal["arguments"]["event_id"] for proposal in lessons_only["proposals"]],
+            [2],
+        )
+        self.assertEqual(
+            [proposal["arguments"]["event_id"] for proposal in school_only["proposals"]],
+            [1],
+        )
+        completion.assert_not_called()
+
 
 class AssistantScheduleMutationTests(unittest.TestCase):
     def setUp(self) -> None:
