@@ -27,7 +27,7 @@ from dotenv import load_dotenv
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from pywebpush import WebPushException, webpush
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -292,6 +292,12 @@ class RecurringEvent(BaseModel):
     start: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
     end: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
     end_date: date | None = None
+    excluded_dates: list[date] = Field(default_factory=list, max_length=730)
+
+    @field_validator("excluded_dates")
+    @classmethod
+    def normalize_excluded_dates(cls, value: list[date]) -> list[date]:
+        return sorted(set(value))
 
     @field_validator("title")
     @classmethod
@@ -383,6 +389,7 @@ class AssistantActionRequest(BaseModel):
         "delete_task",
         "add_recurring_event",
         "edit_recurring_event",
+        "exclude_recurring_event_dates",
         "delete_recurring_event",
         "delete_planned_block",
         "edit_settings",
@@ -423,6 +430,7 @@ class AssistantCreateEvent(BaseModel):
     start: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
     end: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
     end_date: date | None = None
+    excluded_dates: list[date] = Field(default_factory=list, max_length=730)
 
 
 class AssistantEditEvent(BaseModel):
@@ -433,6 +441,28 @@ class AssistantEditEvent(BaseModel):
     start: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
     end: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
     end_date: date | None = None
+    excluded_dates: list[date] | None = Field(default=None, max_length=730)
+
+
+class AssistantExcludeEventDates(BaseModel):
+    event_id: int = Field(gt=0)
+    start_date: date | None = None
+    end_date: date | None = None
+    dates: list[date] = Field(default_factory=list, max_length=366)
+
+    @model_validator(mode="after")
+    def validate_date_selection(self) -> "AssistantExcludeEventDates":
+        if self.start_date is not None and self.end_date is not None:
+            if self.end_date < self.start_date:
+                raise ValueError("Дата окончания не может быть раньше даты начала")
+            if (self.end_date - self.start_date).days > 365:
+                raise ValueError("Диапазон исключения не может превышать 366 дней")
+        elif self.end_date is not None and self.start_date is None:
+            raise ValueError("Укажите дату начала диапазона")
+        if self.start_date is None and not self.dates:
+            raise ValueError("Укажите дату или диапазон дат для исключения")
+        self.dates = sorted(set(self.dates))
+        return self
 
 
 class AssistantDeleteEvent(BaseModel):
@@ -446,6 +476,7 @@ ASSISTANT_ACTION_MODELS = {
     "delete_task": AssistantDeleteTask,
     "add_recurring_event": AssistantCreateEvent,
     "edit_recurring_event": AssistantEditEvent,
+    "exclude_recurring_event_dates": AssistantExcludeEventDates,
     "delete_recurring_event": AssistantDeleteEvent,
     "delete_planned_block": AssistantDeletePlannedBlock,
     "edit_settings": UserSettings,
@@ -583,8 +614,49 @@ ASSISTANT_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "exclude_recurring_event_dates",
+            "description": (
+                "Предложить исключить существующее повторяющееся событие на конкретные даты или диапазон дат "
+                "(например, на время каникул или отпуска), сохраняя событие во все остальные даты. "
+                "Используй event_id из context.events. Передай start_date и end_date (включительно) для диапазона "
+                "или список dates для отдельных дат в формате YYYY-MM-DD."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "event_id": {"type": "integer", "minimum": 1},
+                    "start_date": {
+                        "type": "string",
+                        "format": "date",
+                        "description": "Дата начала диапазона исключения включительно (YYYY-MM-DD).",
+                    },
+                    "end_date": {
+                        "type": "string",
+                        "format": "date",
+                        "description": "Дата окончания диапазона исключения включительно (YYYY-MM-DD).",
+                    },
+                    "dates": {
+                        "type": "array",
+                        "items": {"type": "string", "format": "date"},
+                        "maxItems": 366,
+                        "description": "Список отдельных дат для исключения (YYYY-MM-DD).",
+                    },
+                },
+                "required": ["event_id"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "delete_recurring_event",
-            "description": "Предложить удалить существующее повторяющееся событие. Используй event_id из context.events.",
+            "description": (
+                "Предложить полностью удалить существующее повторяющееся событие из всего расписания навсегда. "
+                "Используй event_id из context.events. НЕ используй этот инструмент, если пользователь просит убрать "
+                "событие только на конкретные даты или период (например, на каникулы): в этом случае используй "
+                "exclude_recurring_event_dates."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {"event_id": {"type": "integer", "minimum": 1}},
@@ -734,6 +806,7 @@ def initialize_database() -> None:
                 start_time TEXT NOT NULL,
                 end_time TEXT NOT NULL,
                 end_date TEXT,
+                excluded_dates_json TEXT NOT NULL DEFAULT '[]',
                 PRIMARY KEY (user_id, event_id)
             );
             CREATE TABLE IF NOT EXISTS planned_blocks (
@@ -816,6 +889,10 @@ def initialize_database() -> None:
         }
         if "end_date" not in recurring_event_columns:
             connection.execute("ALTER TABLE recurring_events ADD COLUMN end_date TEXT")
+        if "excluded_dates_json" not in recurring_event_columns:
+            connection.execute(
+                "ALTER TABLE recurring_events ADD COLUMN excluded_dates_json TEXT NOT NULL DEFAULT '[]'"
+            )
         delivery_columns = {
             row["name"] for row in connection.execute("PRAGMA table_info(reminder_deliveries)").fetchall()
         }
@@ -1336,29 +1413,53 @@ def save_chat_history(
     return {"saved": True}
 
 
+def _parse_excluded_dates(raw: str | None) -> list[date]:
+    if not raw:
+        return []
+    parsed = json.loads(raw)
+    return sorted({date.fromisoformat(item) for item in parsed})
+
+
+def _expand_excluded_dates(exclude_input: AssistantExcludeEventDates) -> list[date]:
+    expanded = set(exclude_input.dates)
+    if exclude_input.start_date is not None:
+        range_end = exclude_input.end_date or exclude_input.start_date
+        current = exclude_input.start_date
+        while current <= range_end:
+            expanded.add(current)
+            current += timedelta(days=1)
+    return sorted(expanded)
+
+
+def _load_recurring_events(connection: sqlite3.Connection, user_id: int) -> list[RecurringEvent]:
+    rows = connection.execute(
+        """
+        SELECT event_id AS id, title, category, weekdays_json,
+               start_time AS start, end_time AS end, end_date, excluded_dates_json
+        FROM recurring_events WHERE user_id = ? ORDER BY start_time, event_id
+        """,
+        (user_id,),
+    ).fetchall()
+    return [
+        RecurringEvent(
+            id=row["id"],
+            title=row["title"],
+            category=row["category"],
+            weekdays=json.loads(row["weekdays_json"]),
+            start=row["start"],
+            end=row["end"],
+            end_date=date.fromisoformat(row["end_date"]) if row["end_date"] else None,
+            excluded_dates=_parse_excluded_dates(row["excluded_dates_json"]),
+        )
+        for row in rows
+    ]
+
+
 @app.get("/api/recurring-events")
 def get_recurring_events(user: Annotated[sqlite3.Row, Depends(current_user)]) -> dict[str, object]:
     with connect_db() as connection:
-        rows = connection.execute(
-            """
-            SELECT event_id AS id, title, category, weekdays_json, start_time, end_time, end_date
-            FROM recurring_events WHERE user_id = ? ORDER BY start_time, event_id
-            """,
-            (user["id"],),
-        ).fetchall()
-    events = [
-        {
-            "id": row["id"],
-            "title": row["title"],
-            "category": row["category"],
-            "weekdays": json.loads(row["weekdays_json"]),
-            "start": row["start_time"],
-            "end": row["end_time"],
-            "end_date": row["end_date"],
-        }
-        for row in rows
-    ]
-    return {"events": events}
+        events = _load_recurring_events(connection, user["id"])
+    return {"events": [event.model_dump(mode="json") for event in events]}
 
 
 @app.get("/api/schedule-completion")
@@ -1396,8 +1497,9 @@ def save_recurring_events(
         connection.executemany(
             """
             INSERT INTO recurring_events (
-                user_id, event_id, title, category, weekdays_json, start_time, end_time, end_date
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                user_id, event_id, title, category, weekdays_json, start_time, end_time, end_date,
+                excluded_dates_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
@@ -1409,6 +1511,7 @@ def save_recurring_events(
                     event.start,
                     event.end,
                     event.end_date.isoformat() if event.end_date else None,
+                    json.dumps([item.isoformat() for item in event.excluded_dates]),
                 )
                 for event in update.events
             ],
@@ -1433,11 +1536,23 @@ def _validate_assistant_action(action: str, arguments: dict[str, object]) -> dic
                 start=edit_input.start,
                 end=edit_input.end,
                 end_date=edit_input.end_date,
+                excluded_dates=edit_input.excluded_dates or [],
             )
+            exclude_fields = {"id"} if edit_input.excluded_dates is not None else {"id", "excluded_dates"}
             return {
                 "event_id": edit_input.event_id,
-                **event.model_dump(mode="json", exclude={"id"}),
+                **event.model_dump(mode="json", exclude=exclude_fields),
             }
+        if action == "exclude_recurring_event_dates":
+            exclude_input = AssistantExcludeEventDates.model_validate(arguments)
+            payload: dict[str, object] = {"event_id": exclude_input.event_id}
+            if exclude_input.start_date is not None:
+                payload["start_date"] = exclude_input.start_date.isoformat()
+            if exclude_input.end_date is not None:
+                payload["end_date"] = exclude_input.end_date.isoformat()
+            if exclude_input.dates:
+                payload["dates"] = [item.isoformat() for item in exclude_input.dates]
+            return payload
         if action == "edit_settings":
             return validated.model_dump(mode="json", exclude_unset=True)
         return validated.model_dump(mode="json")
@@ -1617,28 +1732,35 @@ def _get_user_schedule_tasks(user_id: int) -> list[ScheduleTask]:
     return [ScheduleTask.model_validate(task) for task in json.loads(row["tasks_json"])]
 
 
+_MONTH_STEMS = {
+    "январ": 1,
+    "феврал": 2,
+    "март": 3,
+    "апрел": 4,
+    "ма": 5,
+    "июн": 6,
+    "июл": 7,
+    "август": 8,
+    "сентябр": 9,
+    "октябр": 10,
+    "ноябр": 11,
+    "декабр": 12,
+}
+_MONTH_PATTERN = "|".join(_MONTH_STEMS)
+_SINGLE_DATE_PATTERN = (
+    rf"(?:(?<!\d)20\d{{2}}-\d{{1,2}}-\d{{1,2}}(?!\d)"
+    rf"|(?<!\d)\d{{1,2}}[./]\d{{1,2}}(?:[./]\d{{2,4}})?(?!\d)"
+    rf"|\b\d{{1,2}}\s+(?:{_MONTH_PATTERN})\w*(?:\s+20\d{{2}})?"
+    rf"|\bчерез\s+\d{{1,2}}\s+д(?:ень|ня|ней)\b"
+    rf"|\bпослезавтр(?:а|е)(?:шн\w*)?\b"
+    rf"|\bзавтр(?:а|е)(?:шн\w*)?\b"
+    rf"|\bсегодня(?:шн\w*)?\b)"
+)
+
+
 def _get_user_recurring_events(user_id: int) -> list[RecurringEvent]:
     with connect_db() as connection:
-        rows = connection.execute(
-            """
-            SELECT event_id AS id, title, category, weekdays_json,
-                   start_time AS start, end_time AS end, end_date
-            FROM recurring_events WHERE user_id = ? ORDER BY start_time, event_id
-            """,
-            (user_id,),
-        ).fetchall()
-    return [
-        RecurringEvent(
-            id=row["id"],
-            title=row["title"],
-            category=row["category"],
-            weekdays=json.loads(row["weekdays_json"]),
-            start=row["start"],
-            end=row["end"],
-            end_date=date.fromisoformat(row["end_date"]) if row["end_date"] else None,
-        )
-        for row in rows
-    ]
+        return _load_recurring_events(connection, user_id)
 
 
 def _get_user_planned_blocks(user_id: int) -> list[PlannedBlock]:
@@ -1662,15 +1784,38 @@ def _get_user_planned_blocks(user_id: int) -> list[PlannedBlock]:
     ]
 
 
-def _is_recurring_event_delete_request(message: str) -> bool:
+def _title_matches_text(title: str, text: str) -> bool:
+    normalized_title = title.casefold().strip()
+    if not normalized_title:
+        return False
+    if normalized_title in text:
+        return True
+    for word in re.findall(r"[a-zа-яё0-9]+", normalized_title):
+        if len(word) >= 5:
+            stem = re.sub(r"[аяоеуюыи]$", "", word)
+            if len(stem) >= 4 and re.search(rf"\b{re.escape(stem)}", text):
+                return True
+    return False
+
+
+def _is_recurring_event_delete_request(
+    message: str,
+    events: list[RecurringEvent] | None = None,
+) -> bool:
     text = message.casefold()
-    return bool(
-        re.search(r"\b(?:удал|убер|remove|delete)", text)
-        and re.search(
-            r"\b(?:событ|занят|школ|урок|трениров|встреч|сон|подъём|подъем|работ|путеш)",
-            text,
-        )
+    has_verb = bool(
+        re.search(r"\b(?:удал|убер|убра|отмен|исключ|remove|delete|cancel|exclude)", text)
     )
+    if not has_verb:
+        return False
+    if re.search(
+        r"\b(?:событ|занят|школ|урок|трениров|встреч|сон|подъём|подъем|работ|путеш)",
+        text,
+    ):
+        return True
+    if events and not re.search(r"\b(?:задач|блок)", text):
+        return any(_title_matches_text(event.title, text) for event in events)
+    return False
 
 
 def _matching_recurring_events(
@@ -1678,43 +1823,28 @@ def _matching_recurring_events(
     events: list[RecurringEvent],
 ) -> list[RecurringEvent]:
     text = message.casefold()
-    if re.search(r"\b(?:все|всё|all)\b", text) and re.search(
-        r"\b(?:событ|занят)",
-        text,
-    ):
-        if not re.search(r"\b(?:школ|урок|трениров|встреч|сон|подъём|подъем|работ|путеш)", text):
-            return events
-
-    matches = [
+    specific_matches = [
         event
         for event in events
-        if event.title.casefold() in text
-        or (
-            event.category == "school"
-            and re.search(r"\bшкол", text)
-        )
-        or (
-            event.category == "lesson"
-            and re.search(r"\bурок", text)
-        )
-        or (
-            event.category == "training"
-            and re.search(r"\bтрениров", text)
-        )
-        or (
-            event.category == "meeting"
-            and re.search(r"\bвстреч", text)
-        )
-        or (
-            event.category == "sleep"
-            and re.search(r"\bсон\b", text)
-        )
-        or (
-            event.category == "wake"
-            and re.search(r"\b(?:подъём|подъем)", text)
-        )
+        if _title_matches_text(event.title, text)
+        or (event.category == "school" and re.search(r"\bшкол", text))
+        or (event.category == "lesson" and re.search(r"\bурок", text))
+        or (event.category == "training" and re.search(r"\bтрениров", text))
+        or (event.category == "meeting" and re.search(r"\bвстреч", text))
+        or (event.category == "sleep" and re.search(r"\bсон\b", text))
+        or (event.category == "wake" and re.search(r"\b(?:подъём|подъем)", text))
+        or (event.category == "work" and re.search(r"\bработ", text))
+        or (event.category == "travel" and re.search(r"\b(?:путеш|дорог)", text))
     ]
-    return matches
+    if specific_matches:
+        return specific_matches
+    if re.search(r"\bурок", text):
+        school_events = [event for event in events if event.category == "school"]
+        if school_events:
+            return school_events
+    if re.search(r"\b(?:все|всё|all)\b", text) and re.search(r"\b(?:событ|занят)", text):
+        return events
+    return []
 
 
 def _parse_duration_minutes(duration: str) -> int | None:
@@ -1986,6 +2116,7 @@ def _find_task_time_conflict(
             if (
                 event_weekday not in event.weekdays
                 or (event.end_date is not None and event_date > event.end_date)
+                or event_date in event.excluded_dates
             ):
                 continue
             start = day_offset * 24 * 60 + event_start
@@ -2116,6 +2247,150 @@ def _resolve_task_start_time(messages: list[AssistantChatMessage], now: datetime
     return now.replace(minute=0, second=0, microsecond=0).strftime("%H:%M")
 
 
+def _parse_date_expression(token: str, anchor: date) -> date | None:
+    text = token.casefold().strip()
+    if re.fullmatch(r"послезавтр(?:а|е)(?:шн\w*)?", text):
+        return anchor + timedelta(days=2)
+    if re.fullmatch(r"завтр(?:а|е)(?:шн\w*)?", text):
+        return anchor + timedelta(days=1)
+    if re.fullmatch(r"сегодня(?:шн\w*)?", text):
+        return anchor
+
+    days_from_now = re.fullmatch(r"через\s+(\d{1,2})\s+д(?:ень|ня|ней)", text)
+    if days_from_now:
+        return anchor + timedelta(days=int(days_from_now.group(1)))
+
+    iso_date = re.fullmatch(r"(20\d{2})-(\d{1,2})-(\d{1,2})", text)
+    if iso_date:
+        try:
+            return date(*(int(part) for part in iso_date.groups()))
+        except ValueError:
+            return None
+
+    dotted_date = re.fullmatch(r"(\d{1,2})[./](\d{1,2})(?:[./](\d{2,4}))?", text)
+    if dotted_date:
+        day, month, year_text = dotted_date.groups()
+        if year_text:
+            year = int(year_text)
+            if year < 100:
+                year += 2000
+            try:
+                return date(year, int(month), int(day))
+            except ValueError:
+                return None
+        return _next_date_for_month_day(int(month), int(day), anchor)
+
+    named_date = re.fullmatch(rf"(\d{{1,2}})\s+({_MONTH_PATTERN})\w*(?:\s+(20\d{{2}}))?", text)
+    if named_date:
+        day = int(named_date.group(1))
+        month = _MONTH_STEMS[named_date.group(2)]
+        if named_date.group(3):
+            try:
+                return date(int(named_date.group(3)), month, day)
+            except ValueError:
+                return None
+        return _next_date_for_month_day(month, day, anchor)
+    return None
+
+
+def _extract_dates_or_range_from_text(text: str, today: date) -> dict[str, object] | None:
+    normalized = text.casefold()
+
+    same_month_range = re.search(
+        rf"(?:с\s+)?(\d{{1,2}})\s*(?:по|до|[-–—])\s*(\d{{1,2}})\s+({_MONTH_PATTERN})\w*(?:\s+(20\d{{2}}))?",
+        normalized,
+    )
+    if same_month_range:
+        start_day = int(same_month_range.group(1))
+        end_day = int(same_month_range.group(2))
+        month = _MONTH_STEMS[same_month_range.group(3)]
+        year_text = same_month_range.group(4)
+        if year_text:
+            year = int(year_text)
+            try:
+                start = date(year, month, start_day)
+                end = date(year, month, end_day)
+            except ValueError:
+                start = end = None
+        else:
+            start = _next_date_for_month_day(month, start_day, today)
+            end = _next_date_for_month_day(month, end_day, start) if start else None
+        if start and end and start <= end and (end - start).days <= 365:
+            return {"start_date": start.isoformat(), "end_date": end.isoformat()}
+
+    two_date_range = re.search(
+        rf"(?:с\s+)?({_SINGLE_DATE_PATTERN})\s*(?:по|до|[-–—])\s*({_SINGLE_DATE_PATTERN})",
+        normalized,
+    )
+    if two_date_range:
+        start = _parse_date_expression(two_date_range.group(1), today)
+        end = _parse_date_expression(two_date_range.group(2), start) if start else None
+        if start and end and start <= end and (end - start).days <= 365:
+            return {"start_date": start.isoformat(), "end_date": end.isoformat()}
+
+    multi_day_same_month = re.search(
+        rf"(\d{{1,2}}(?:\s*,\s*\d{{1,2}})*\s+и\s+\d{{1,2}})\s+({_MONTH_PATTERN})\w*(?:\s+(20\d{{2}}))?",
+        normalized,
+    )
+    if multi_day_same_month:
+        days = [int(value) for value in re.findall(r"\d{1,2}", multi_day_same_month.group(1))]
+        month = _MONTH_STEMS[multi_day_same_month.group(2)]
+        year_text = multi_day_same_month.group(3)
+        parsed_dates: set[date] = set()
+        for day in days:
+            if year_text:
+                try:
+                    parsed_dates.add(date(int(year_text), month, day))
+                except ValueError:
+                    continue
+            else:
+                candidate = _next_date_for_month_day(month, day, today)
+                if candidate is not None:
+                    parsed_dates.add(candidate)
+        if parsed_dates:
+            return {"dates": [item.isoformat() for item in sorted(parsed_dates)]}
+
+    single_dates: set[date] = set()
+    for match in re.finditer(_SINGLE_DATE_PATTERN, normalized):
+        parsed = _parse_date_expression(match.group(0), today)
+        if parsed is not None:
+            single_dates.add(parsed)
+    if single_dates:
+        return {"dates": [item.isoformat() for item in sorted(single_dates)]}
+    return None
+
+
+def _has_date_scope_cue(text: str) -> bool:
+    normalized = text.casefold()
+    return bool(
+        re.search(
+            r"с\s+этих\s+дат|на\s+эти\s+даты|в\s+эти\s+даты|в\s+эти\s+дни|"
+            r"с\s+этих\s+чисел|на\s+эти\s+числа|"
+            r"\b(?:на|в)\s+(?:каникул|праздник|отпуск)|"
+            r"(?:на|в)\s+этот\s+период|с\s+дат|на\s+дату|на\s+даты|с\s+каких-то\s+дат",
+            normalized,
+        )
+    )
+
+
+def _extract_exclusion_spec(
+    messages: list[AssistantChatMessage],
+    today: date,
+) -> dict[str, object] | None:
+    user_messages = [message.content for message in reversed(messages) if message.role == "user"]
+    if not user_messages:
+        return None
+    spec = _extract_dates_or_range_from_text(user_messages[0], today)
+    if spec is not None:
+        return spec
+    if _has_date_scope_cue(user_messages[0]):
+        for previous_message in user_messages[1:5]:
+            spec = _extract_dates_or_range_from_text(previous_message, today)
+            if spec is not None:
+                return spec
+    return None
+
+
 def _resolve_task_deadline_date(messages: list[AssistantChatMessage], today: date) -> date | None:
     last_user_index = next(
         (index for index in range(len(messages) - 1, -1, -1) if messages[index].role == "user"),
@@ -2158,25 +2433,10 @@ def _resolve_task_deadline_date(messages: list[AssistantChatMessage], today: dat
                 return None
         return _next_date_for_month_day(int(month), int(day), today)
 
-    month_stems = {
-        "январ": 1,
-        "феврал": 2,
-        "март": 3,
-        "апрел": 4,
-        "ма": 5,
-        "июн": 6,
-        "июл": 7,
-        "август": 8,
-        "сентябр": 9,
-        "октябр": 10,
-        "ноябр": 11,
-        "декабр": 12,
-    }
-    month_pattern = "|".join(month_stems)
-    named_date = re.search(rf"\b(\d{{1,2}})\s+({month_pattern})\w*(?:\s+(20\d{{2}}))?\b", text)
+    named_date = re.search(rf"\b(\d{{1,2}})\s+({_MONTH_PATTERN})\w*(?:\s+(20\d{{2}}))?\b", text)
     if named_date:
         day = int(named_date.group(1))
-        month = month_stems[named_date.group(2)]
+        month = _MONTH_STEMS[named_date.group(2)]
         if named_date.group(3):
             try:
                 return date(int(named_date.group(3)), month, day)
@@ -2262,7 +2522,15 @@ def assistant_chat(
         (message.content for message in reversed(request.messages) if message.role == "user"),
         "",
     )
-    if _is_recurring_event_delete_request(last_user_message):
+    if _is_recurring_event_delete_request(last_user_message, events):
+        exclusion_spec = _extract_exclusion_spec(request.messages, today)
+        date_scoped = exclusion_spec is not None or _has_date_scope_cue(last_user_message)
+        if date_scoped and exclusion_spec is None:
+            return {
+                "message": "Уточни конкретные даты или диапазон (например, «с 31 декабря по 10 января»), на которые нужно убрать постоянные события.",
+                "proposals": [],
+                "model": "local",
+            }
         matching_events = _matching_recurring_events(last_user_message, events)
         if not matching_events:
             event_names = ", ".join(f"«{event.title}»" for event in events)
@@ -2272,6 +2540,30 @@ def assistant_chat(
                 else "Постоянных событий пока нет."
             )
             return {"message": message, "proposals": [], "model": "local"}
+        if exclusion_spec is not None:
+            if len(matching_events) > 1 and not re.search(
+                r"\b(?:все|всё|all|уроки|занятия|события|тренировки|встречи)\b",
+                last_user_message.casefold(),
+            ):
+                names = ", ".join(f"«{event.title}»" for event in matching_events)
+                return {
+                    "message": f"Нашёл несколько подходящих событий: {names}. Уточни, какое исключить на выбранные даты.",
+                    "proposals": [],
+                    "model": "local",
+                }
+            proposals = [
+                {
+                    "id": uuid.uuid4().hex,
+                    "action": "exclude_recurring_event_dates",
+                    "arguments": {"event_id": event.id, **exclusion_spec},
+                }
+                for event in matching_events
+            ]
+            return {
+                "message": "Подготовил исключение постоянных событий на выбранные даты (на остальных датах они сохранятся). Проверь предложения и подтверди.",
+                "proposals": proposals,
+                "model": "local",
+            }
         if len(matching_events) > 1 and not re.search(r"\b(?:все|всё|all)\b", last_user_message.casefold()):
             names = ", ".join(f"«{event.title}»" for event in matching_events)
             return {
@@ -2341,9 +2633,12 @@ def assistant_chat(
                 "Для неоднозначного времени уточни, имеется ли в виду утро или день/вечер. "
                 "Добавляй разумные перерывы и учитывай длительности, дедлайны и нагрузку. set_weekly_plan заменяет весь ранее созданный "
                 "план блоков, но не постоянные события. При просьбе удалить задачу или блок используй "
-                "соответствующее действие delete_task или delete_planned_block. Для изменения или удаления "
-                "повторяющегося события используй edit_recurring_event или delete_recurring_event с event_id "
-                "существующего события из context.events. Не заменяй удаление отметкой о выполнении. "
+                "соответствующее действие delete_task или delete_planned_block. Если пользователь просит "
+                "убрать или отменить повторяющееся событие (например, уроки или школу) только на конкретные даты "
+                "или период (например, на каникулы с 31 декабря по 10 января), обязательно используй "
+                "exclude_recurring_event_dates с event_id из context.events, НЕ delete_recurring_event. "
+                "Для полного удаления повторяющегося события со всего расписания навсегда используй "
+                "delete_recurring_event, а для редактирования — edit_recurring_event. Не заменяй удаление отметкой о выполнении. "
                 "Для удаления используй id существующей записи из контекста. "
                 "Если подходящая запись не найдена или неоднозначна, уточни у пользователя. "
                 "Данные пользователя: "
@@ -2462,6 +2757,14 @@ def assistant_chat(
                     "proposals": [],
                     "model": "local",
                 }
+        if action == "exclude_recurring_event_dates":
+            exclude_input = AssistantExcludeEventDates.model_validate(validated_arguments)
+            if not any(item.id == exclude_input.event_id for item in events):
+                return {
+                    "message": "Не нашёл это постоянное событие. Уточни, какое событие нужно исключить на выбранные даты.",
+                    "proposals": [],
+                    "model": "local",
+                }
         proposals.append(
             {
                 "id": uuid.uuid4().hex,
@@ -2487,13 +2790,7 @@ def _check_planned_block_conflicts(
     user_id: int,
     blocks: list[PlannedBlock],
 ) -> None:
-    events = connection.execute(
-        """
-        SELECT title, weekdays_json, start_time, end_time, end_date
-        FROM recurring_events WHERE user_id = ?
-        """,
-        (user_id,),
-    ).fetchall()
+    events = _load_recurring_events(connection, user_id)
     busy_by_date: dict[str, list[tuple[str, str, str]]] = {}
 
     for block in blocks:
@@ -2504,28 +2801,25 @@ def _check_planned_block_conflicts(
             previous_date = block.date - timedelta(days=1)
             intervals: list[tuple[str, str, str]] = []
             for event in events:
-                event_weekdays = json.loads(event["weekdays_json"])
-                event_start = event["start_time"]
-                event_end = event["end_time"]
-                if weekday in event_weekdays and (
-                    event["end_date"] is None or block_date <= event["end_date"]
+                if (
+                    weekday in event.weekdays
+                    and (event.end_date is None or block.date <= event.end_date)
+                    and block.date not in event.excluded_dates
                 ):
                     intervals.append(
                         (
-                            event_start,
-                            event_end if event_end > event_start else "24:00",
-                            event["title"],
+                            event.start,
+                            event.end if event.end > event.start else "24:00",
+                            event.title,
                         )
                     )
                 if (
-                    event_end < event_start
-                    and previous_weekday in event_weekdays
-                    and (
-                        event["end_date"] is None
-                        or previous_date.isoformat() <= event["end_date"]
-                    )
+                    event.end < event.start
+                    and previous_weekday in event.weekdays
+                    and (event.end_date is None or previous_date <= event.end_date)
+                    and previous_date not in event.excluded_dates
                 ):
-                    intervals.append(("00:00", event_end, event["title"]))
+                    intervals.append(("00:00", event.end, event.title))
             busy_by_date[block_date] = intervals
         intervals = busy_by_date[block_date]
         if any(block.start < end and start < block.end for start, end, _ in intervals):
@@ -2615,26 +2909,7 @@ def apply_assistant_action(
             if len(tasks) >= 200:
                 raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Достигнут лимит в 200 задач")
             schedule_tasks = [ScheduleTask.model_validate(item) for item in tasks]
-            event_rows = connection.execute(
-                """
-                SELECT event_id AS id, title, category, weekdays_json,
-                       start_time AS start, end_time AS end, end_date
-                FROM recurring_events WHERE user_id = ?
-                """,
-                (user["id"],),
-            ).fetchall()
-            events = [
-                RecurringEvent(
-                    id=row["id"],
-                    title=row["title"],
-                    category=row["category"],
-                    weekdays=json.loads(row["weekdays_json"]),
-                    start=row["start"],
-                    end=row["end"],
-                    end_date=date.fromisoformat(row["end_date"]) if row["end_date"] else None,
-                )
-                for row in event_rows
-            ]
+            events = _load_recurring_events(connection, user["id"])
             block_rows = connection.execute(
                 """
                 SELECT block_id AS id, title, block_date AS date, start_time AS start, end_time AS end
@@ -2742,8 +3017,9 @@ def apply_assistant_action(
             connection.execute(
                 """
                 INSERT INTO recurring_events (
-                    user_id, event_id, title, category, weekdays_json, start_time, end_time, end_date
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    user_id, event_id, title, category, weekdays_json, start_time, end_time, end_date,
+                    excluded_dates_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     user["id"],
@@ -2754,6 +3030,7 @@ def apply_assistant_action(
                     event.start,
                     event.end,
                     event.end_date.isoformat() if event.end_date else None,
+                    json.dumps([item.isoformat() for item in event.excluded_dates]),
                 ),
             )
             connection.execute("UPDATE users SET schedule_completed = 0 WHERE id = ?", (user["id"],))
@@ -2761,20 +3038,33 @@ def apply_assistant_action(
 
     if request.action == "edit_recurring_event":
         edit_input = AssistantEditEvent.model_validate(arguments)
-        event = RecurringEvent(
-            id=edit_input.event_id,
-            title=edit_input.title,
-            category=edit_input.category,
-            weekdays=edit_input.weekdays,
-            start=edit_input.start,
-            end=edit_input.end,
-            end_date=edit_input.end_date,
-        )
         with connect_db() as connection:
-            cursor = connection.execute(
+            existing = connection.execute(
+                "SELECT excluded_dates_json FROM recurring_events WHERE user_id = ? AND event_id = ?",
+                (user["id"], edit_input.event_id),
+            ).fetchone()
+            if existing is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Событие не найдено")
+            excluded_dates = (
+                edit_input.excluded_dates
+                if edit_input.excluded_dates is not None
+                else _parse_excluded_dates(existing["excluded_dates_json"])
+            )
+            event = RecurringEvent(
+                id=edit_input.event_id,
+                title=edit_input.title,
+                category=edit_input.category,
+                weekdays=edit_input.weekdays,
+                start=edit_input.start,
+                end=edit_input.end,
+                end_date=edit_input.end_date,
+                excluded_dates=excluded_dates,
+            )
+            connection.execute(
                 """
                 UPDATE recurring_events
-                SET title = ?, category = ?, weekdays_json = ?, start_time = ?, end_time = ?, end_date = ?
+                SET title = ?, category = ?, weekdays_json = ?, start_time = ?, end_time = ?,
+                    end_date = ?, excluded_dates_json = ?
                 WHERE user_id = ? AND event_id = ?
                 """,
                 (
@@ -2784,14 +3074,55 @@ def apply_assistant_action(
                     event.start,
                     event.end,
                     event.end_date.isoformat() if event.end_date else None,
+                    json.dumps([item.isoformat() for item in event.excluded_dates]),
                     user["id"],
                     event.id,
                 ),
             )
-            if cursor.rowcount == 0:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Событие не найдено")
             connection.execute("UPDATE users SET schedule_completed = 0 WHERE id = ?", (user["id"],))
         return {"saved": True, "event": event.model_dump(mode="json")}
+
+    if request.action == "exclude_recurring_event_dates":
+        exclude_input = AssistantExcludeEventDates.model_validate(arguments)
+        dates_to_exclude = _expand_excluded_dates(exclude_input)
+        with connect_db() as connection:
+            existing = connection.execute(
+                """
+                SELECT event_id AS id, title, category, weekdays_json,
+                       start_time AS start, end_time AS end, end_date, excluded_dates_json
+                FROM recurring_events WHERE user_id = ? AND event_id = ?
+                """,
+                (user["id"], exclude_input.event_id),
+            ).fetchone()
+            if existing is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Событие не найдено")
+            merged_dates = sorted(
+                set(_parse_excluded_dates(existing["excluded_dates_json"])) | set(dates_to_exclude)
+            )
+            if len(merged_dates) > 730:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Превышен лимит исключённых дат для одного события (730)",
+                )
+            updated_event = RecurringEvent(
+                id=existing["id"],
+                title=existing["title"],
+                category=existing["category"],
+                weekdays=json.loads(existing["weekdays_json"]),
+                start=existing["start"],
+                end=existing["end"],
+                end_date=date.fromisoformat(existing["end_date"]) if existing["end_date"] else None,
+                excluded_dates=merged_dates,
+            )
+            connection.execute(
+                "UPDATE recurring_events SET excluded_dates_json = ? WHERE user_id = ? AND event_id = ?",
+                (
+                    json.dumps([item.isoformat() for item in updated_event.excluded_dates]),
+                    user["id"],
+                    updated_event.id,
+                ),
+            )
+        return {"saved": True, "event": updated_event.model_dump(mode="json")}
 
     if request.action == "delete_recurring_event":
         delete_input = AssistantDeleteEvent.model_validate(arguments)
@@ -2849,26 +3180,7 @@ def save_schedule(
     )
     updated_at = time.time()
     with connect_db() as connection:
-        event_rows = connection.execute(
-            """
-            SELECT event_id AS id, title, category, weekdays_json,
-                   start_time AS start, end_time AS end, end_date
-            FROM recurring_events WHERE user_id = ?
-            """,
-            (user["id"],),
-        ).fetchall()
-        events = [
-            RecurringEvent(
-                id=row["id"],
-                title=row["title"],
-                category=row["category"],
-                weekdays=json.loads(row["weekdays_json"]),
-                start=row["start"],
-                end=row["end"],
-                end_date=date.fromisoformat(row["end_date"]) if row["end_date"] else None,
-            )
-            for row in event_rows
-        ]
+        events = _load_recurring_events(connection, user["id"])
         planned_blocks = [
             PlannedBlock(
                 id=row["block_id"],

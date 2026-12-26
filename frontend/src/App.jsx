@@ -154,6 +154,7 @@ const createEventDraft = () => ({
   weekdays: [weekdayForDate(new Date())],
   start: '08:00',
   end: '09:00',
+  excluded_dates: [],
 })
 const moveDate = (date, days) => {
   const result = new Date(date)
@@ -200,27 +201,44 @@ const nextHalfHourSlot = (baseDate = new Date()) => {
     start_time: `${String(next.getHours()).padStart(2, '0')}:${String(next.getMinutes()).padStart(2, '0')}`,
   }
 }
-const getBlocksForDate = (date, events, plannedBlocks, tasks = []) => [
-  ...events
+const isEventExcludedOnDate = (event, key) => (
+  Array.isArray(event.excluded_dates) && event.excluded_dates.includes(key)
+)
+const getExcludedEventsForDate = (date, events) => {
+  const key = dateKey(date)
+  return events
     .filter((event) => (
       event.weekdays.includes(weekdayForDate(date))
-      && (!event.end_date || dateKey(date) <= event.end_date)
+      && (!event.end_date || key <= event.end_date)
+      && isEventExcludedOnDate(event, key)
     ))
-    .map((event) => ({ ...event, isPlanned: false })),
-  ...plannedBlocks
-    .filter((block) => block.date === dateKey(date))
-    .map((block) => ({ ...block, category: 'planned', isPlanned: true })),
-  ...tasks
-    .filter((task) => task.deadline_date === dateKey(date))
-    .map((task) => ({
-      ...task,
-      start: task.start_time || '',
-      end: '',
-      category: 'task',
-      isPlanned: false,
-      isTask: true,
-    })),
-].sort((left, right) => left.start.localeCompare(right.start))
+    .sort((left, right) => left.start.localeCompare(right.start))
+}
+const getBlocksForDate = (date, events, plannedBlocks, tasks = []) => {
+  const key = dateKey(date)
+  return [
+    ...events
+      .filter((event) => (
+        event.weekdays.includes(weekdayForDate(date))
+        && (!event.end_date || key <= event.end_date)
+        && !isEventExcludedOnDate(event, key)
+      ))
+      .map((event) => ({ ...event, isPlanned: false })),
+    ...plannedBlocks
+      .filter((block) => block.date === key)
+      .map((block) => ({ ...block, category: 'planned', isPlanned: true })),
+    ...tasks
+      .filter((task) => task.deadline_date === key)
+      .map((task) => ({
+        ...task,
+        start: task.start_time || '',
+        end: '',
+        category: 'task',
+        isPlanned: false,
+        isTask: true,
+      })),
+  ].sort((left, right) => left.start.localeCompare(right.start))
+}
 
 const eventCategories = {
   sleep: 'Сон',
@@ -336,6 +354,23 @@ const describeProposal = (proposal, tasks, plannedBlocks, events) => {
     const endDate = args.end_date ? ` до ${formatDateKey(args.end_date)}` : ''
     return `Изменить событие${current} на «${args.title}» (${args.weekdays.join(', ')}, ${args.start}–${args.end}${endDate}).`
   }
+  if (action === 'exclude_recurring_event_dates') {
+    const event = events.find((item) => item.id === args.event_id)
+    const eventLabel = `«${event?.title ?? `#${args.event_id}`}»`
+    if (args.start_date && args.end_date && args.start_date !== args.end_date) {
+      return `Убрать повторяющееся событие ${eventLabel} с ${formatDateKey(args.start_date)} по ${formatDateKey(args.end_date)} (на остальных датах событие сохранится).`
+    }
+    if (args.start_date) {
+      return `Убрать повторяющееся событие ${eventLabel} на ${formatDateKey(args.start_date)} (на остальных датах событие сохранится).`
+    }
+    const dates = Array.isArray(args.dates) ? args.dates : []
+    if (dates.length === 1) {
+      return `Убрать повторяющееся событие ${eventLabel} на ${formatDateKey(dates[0])} (на остальных датах событие сохранится).`
+    }
+    const preview = dates.slice(0, 6).map((item) => formatDateKey(item)).join(', ')
+    const remaining = dates.length > 6 ? ` и ещё ${dates.length - 6}` : ''
+    return `Убрать повторяющееся событие ${eventLabel} на даты: ${preview}${remaining} (на остальных датах событие сохранится).`
+  }
   if (action === 'delete_recurring_event') {
     const event = events.find((item) => item.id === args.event_id)
     return `Удалить повторяющееся событие «${event?.title ?? `#${args.event_id}`}».`
@@ -437,6 +472,7 @@ function App() {
   )
   const todayBlocks = getBlocksForDate(todayDate, events, plannedBlocks, tasks)
   const selectedDayBlocks = getBlocksForDate(calendarDate, events, plannedBlocks, tasks)
+  const selectedDayExcludedEvents = getExcludedEventsForDate(calendarDate, events)
   const monthDays = useMemo(() => {
     const firstDay = new Date(calendarMonth.getFullYear(), calendarMonth.getMonth(), 1)
     const offset = (firstDay.getDay() + 6) % 7
@@ -1173,6 +1209,10 @@ function App() {
           event.id === data.event.id ? data.event : event
         )))
         setScheduleCompleted(false)
+      } else if (proposal.action === 'exclude_recurring_event_dates') {
+        setEvents((current) => current.map((event) => (
+          event.id === data.event.id ? data.event : event
+        )))
       } else if (proposal.action === 'delete_recurring_event') {
         setEvents((current) => current.filter((event) => event.id !== data.event_id))
         setScheduleCompleted(false)
@@ -1201,6 +1241,13 @@ function App() {
   }
 
   const handleDismissProposal = (proposalId) => updateProposalStatus(proposalId, 'dismissed')
+
+  const handleConfirmAllProposals = async (proposals) => {
+    const pendingProposals = proposals.filter((proposal) => proposal.status === 'pending')
+    for (const proposal of pendingProposals) {
+      await handleConfirmProposal(proposal)
+    }
+  }
 
   const handleAddTask = (draft, setDraft) => {
     if (scheduleOwner !== user.username || scheduleStatus === 'loading' || !draft.title.trim()) return
@@ -1595,6 +1642,31 @@ function App() {
     await persistEvents(events.filter((event) => event.id !== eventId))
   }
 
+  const handleExcludeEventOnDate = async (eventId, targetDateKey) => {
+    const nextEvents = events.map((event) => {
+      if (event.id !== eventId) return event
+      const existing = Array.isArray(event.excluded_dates) ? event.excluded_dates : []
+      if (existing.includes(targetDateKey)) return event
+      return {
+        ...event,
+        excluded_dates: [...existing, targetDateKey].sort(),
+      }
+    })
+    await persistEvents(nextEvents)
+  }
+
+  const handleRestoreEventOnDate = async (eventId, targetDateKey) => {
+    const nextEvents = events.map((event) => {
+      if (event.id !== eventId) return event
+      const existing = Array.isArray(event.excluded_dates) ? event.excluded_dates : []
+      return {
+        ...event,
+        excluded_dates: existing.filter((item) => item !== targetDateKey),
+      }
+    })
+    await persistEvents(nextEvents)
+  }
+
   const handleCompleteSchedule = async () => {
     if (
       eventsOwner !== user.username
@@ -1762,7 +1834,11 @@ function App() {
             </header>
             <div className="calendar-day-list">
               {selectedDayBlocks.length === 0 ? (
-                <p className="empty-events">На эту дату записей нет.</p>
+                <p className="empty-events">
+                  {selectedDayExcludedEvents.length > 0
+                    ? 'На эту дату активных записей нет.'
+                    : 'На эту дату записей нет.'}
+                </p>
               ) : (
                 selectedDayBlocks.map((block) => (
                   <article
@@ -1777,6 +1853,15 @@ function App() {
                       <strong>{block.title}</strong>
                       <span>{block.isTask ? (block.done ? 'Задача выполнена' : 'Задача') : block.isPlanned ? 'План' : eventCategories[block.category]}</span>
                       <div className="event-actions">
+                        {!block.isTask && !block.isPlanned && (
+                          <button
+                            type="button"
+                            disabled={eventsOwner !== user.username || eventsStatus === 'loading' || eventsStatus === 'saving'}
+                            onClick={() => void handleExcludeEventOnDate(block.id, dateKey(calendarDate))}
+                          >
+                            Убрать на этот день
+                          </button>
+                        )}
                         <button
                           type="button"
                           disabled={block.isTask
@@ -1790,12 +1875,41 @@ function App() {
                             else void handleDeleteEvent(block.id)
                           }}
                         >
-                          {block.isTask ? 'Удалить задачу' : 'Удалить'}
+                          {block.isTask ? 'Удалить задачу' : block.isPlanned ? 'Удалить' : 'Удалить совсем'}
                         </button>
                       </div>
                     </div>
                   </article>
                 ))
+              )}
+              {selectedDayExcludedEvents.length > 0 && (
+                <div className="calendar-day-excluded-section">
+                  <h3 className="calendar-day-excluded-heading">Отменено на эту дату</h3>
+                  {selectedDayExcludedEvents.map((event) => (
+                    <article
+                      className={`calendar-day-event excluded ${categoryStyles[event.category]}`}
+                      key={`excluded-${event.id}`}
+                    >
+                      <div className="calendar-day-time">
+                        <strong>{event.start}</strong>
+                        <span>{event.end}</span>
+                      </div>
+                      <div className="calendar-day-event-body">
+                        <strong>{event.title}</strong>
+                        <span>{eventCategories[event.category]} · отменено на эту дату</span>
+                        <div className="event-actions">
+                          <button
+                            type="button"
+                            disabled={eventsOwner !== user.username || eventsStatus === 'loading' || eventsStatus === 'saving'}
+                            onClick={() => void handleRestoreEventOnDate(event.id, dateKey(calendarDate))}
+                          >
+                            Вернуть
+                          </button>
+                        </div>
+                      </div>
+                    </article>
+                  ))}
+                </div>
               )}
             </div>
           </section>
@@ -2456,6 +2570,15 @@ function App() {
                       <strong>{block.title}</strong>
                       <span>{block.isTask ? (block.done ? 'Задача выполнена' : 'Задача') : block.isPlanned ? 'План' : eventCategories[block.category]}</span>
                       <div className="event-actions">
+                        {!block.isTask && !block.isPlanned && (
+                          <button
+                            type="button"
+                            disabled={eventsOwner !== user.username || eventsStatus === 'loading' || eventsStatus === 'saving'}
+                            onClick={() => void handleExcludeEventOnDate(block.id, todayKey)}
+                          >
+                            Убрать на этот день
+                          </button>
+                        )}
                         <button
                           type="button"
                           disabled={block.isTask
@@ -2469,7 +2592,7 @@ function App() {
                             else void handleDeleteEvent(block.id)
                           }}
                         >
-                          Удалить
+                          {block.isTask || block.isPlanned ? 'Удалить' : 'Удалить совсем'}
                         </button>
                       </div>
                     </div>
@@ -2511,6 +2634,7 @@ function App() {
                     {monthDays.map((date) => {
                       const key = dateKey(date)
                       const dayBlocks = getBlocksForDate(date, events, plannedBlocks, tasks)
+                      const excludedEvents = getExcludedEventsForDate(date, events)
                       const dayEntries = dayBlocks.map((block) => ({ kind: 'event', block }))
                       return (
                         <button
@@ -2518,8 +2642,8 @@ function App() {
                           type="button"
                           role="gridcell"
                           aria-pressed={key === dateKey(calendarDate)}
-                          aria-label={`${date.toLocaleDateString('ru-RU')}, записей: ${dayBlocks.length}`}
-                          className={`month-day ${date.getMonth() !== calendarMonth.getMonth() ? 'outside-month' : ''} ${key === dateKey(calendarDate) ? 'selected' : ''}`}
+                          aria-label={`${date.toLocaleDateString('ru-RU')}, записей: ${dayBlocks.length}${excludedEvents.length > 0 ? `, отменено: ${excludedEvents.length}` : ''}`}
+                          className={`month-day ${date.getMonth() !== calendarMonth.getMonth() ? 'outside-month' : ''} ${key === dateKey(calendarDate) ? 'selected' : ''} ${excludedEvents.length > 0 ? 'has-excluded' : ''}`}
                           onClick={() => {
                             setCalendarDate(date)
                             setCalendarDayOpen(true)
@@ -2533,6 +2657,14 @@ function App() {
                               </span>
                             ))}
                             {dayEntries.length > 2 && <span className="month-more">+{dayEntries.length - 2} ещё</span>}
+                            {excludedEvents.length > 0 && (
+                              <span
+                                className="month-excluded"
+                                title={excludedEvents.map((item) => item.title).join(', ')}
+                              >
+                                Отменено: {excludedEvents.length}
+                              </span>
+                            )}
                           </span>
                         </button>
                       )
@@ -2587,6 +2719,15 @@ function App() {
                               {block.isTask ? (block.done ? 'Задача выполнена' : 'Задача') : block.isPlanned ? 'План' : eventCategories[block.category]}
                             </span>
                             <div className="event-actions">
+                              {!block.isTask && !block.isPlanned && (
+                                <button
+                                  type="button"
+                                  disabled={eventsOwner !== user.username || eventsStatus === 'loading' || eventsStatus === 'saving'}
+                                  onClick={() => void handleExcludeEventOnDate(block.id, dateKey(date))}
+                                >
+                                  Убрать на этот день
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 disabled={block.isTask
@@ -2600,7 +2741,7 @@ function App() {
                                   else void handleDeleteEvent(block.id)
                                 }}
                               >
-                                Удалить
+                                {block.isTask || block.isPlanned ? 'Удалить' : 'Удалить совсем'}
                               </button>
                             </div>
                           </article>
@@ -2640,6 +2781,17 @@ function App() {
                   <div className={`message ${message.role} ${message.role === 'assistant' ? 'strong' : ''}`}>
                     {message.content}
                   </div>
+                  {message.proposals?.filter((proposal) => proposal.status === 'pending').length > 1 && (
+                    <div className="proposal-batch-actions">
+                      <button
+                        className="primary-btn"
+                        type="button"
+                        onClick={() => void handleConfirmAllProposals(message.proposals)}
+                      >
+                        Подтвердить все
+                      </button>
+                    </div>
+                  )}
                   {message.proposals?.map((proposal) => (
                     <div className="proposal-card" key={proposal.id}>
                       <p>{describeProposal(proposal, tasks, plannedBlocks, events)}</p>
